@@ -60,12 +60,13 @@
         </svg>
         <div class="ring-center">
           <span class="ring-value" id="hero-readiness">—</span>
-          <span class="ring-label">Readiness</span>
+          <span class="ring-label" id="hero-ring-label">Readiness</span>
         </div>
       </div>
 
       <div class="hero-details">
         <div class="hero-badges">
+          <span class="pill" id="hero-device-pill">Garmin</span>
           <span class="pill" id="hero-date-pill">—</span>
           <span class="pill pill-accent" id="hero-hrv-pill">HRV: —</span>
         </div>
@@ -153,13 +154,16 @@
             <tr>
               <th>Date</th>
               <th>Activity</th>
+              <th class="num">Distance</th>
               <th class="num">Duration</th>
+              <th class="num">Avg / Max HR</th>
+              <th class="num">Calories</th>
               <th>Aerobic TE</th>
               <th>Anaerobic TE</th>
             </tr>
           </thead>
           <tbody id="activities-tbody">
-            <tr><td colspan="5" class="empty-cell">No activities synced yet.</td></tr>
+            <tr><td colspan="8" class="empty-cell">No activities synced yet.</td></tr>
           </tbody>
         </table>
       </div>
@@ -213,18 +217,16 @@
         </summary>
         <div class="table-wrap details-body">
           <table class="data-table compact">
-            <thead>
+            <thead id="daily-thead">
               <tr>
                 <th>Date</th>
-                <th class="num">Readiness</th>
                 <th class="num">Sleep</th>
-                <th class="num">RHR</th>
-                <th>HRV</th>
-                <th class="num">Acute Load</th>
+                <th class="num">HRV</th>
+                <th class="num">RHR / Peak HR</th>
                 <th class="num">Body Battery</th>
-                <th class="num">Stress</th>
+                <th class="num">Stress (Avg / Peak)</th>
                 <th class="num">Steps</th>
-                <th class="num">Int. Mins</th>
+                <th class="num">Active kcal</th>
               </tr>
             </thead>
             <tbody id="daily-tbody"></tbody>

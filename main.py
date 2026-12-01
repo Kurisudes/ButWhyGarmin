@@ -102,69 +102,121 @@ async def _send_llm_reply(message, text: str) -> None:
             await message.reply_text(chunk)
 
 
-_SIMPLE_METRIC_FIELDS = (
-    ("RHR", " bpm"),
-    ("HRV Status", ""),
-    ("Sleep Score", ""),
-    ("Training Readiness", ""),
-    ("Acute Load", ""),
-    ("Readiness Feedback", ""),
-)
-
-
-def _format_metrics_checklist(row) -> str:
+def _format_metrics_checklist(row, device: dict | None = None) -> str:
     """
-    Render a daily_metrics row (column order: date, rhr, hrv_status,
-    sleep_score, training_readiness, acute_load, dsw_prompt,
-    body_battery_charged, body_battery_drained, stress_avg, stress_max,
-    steps, steps_goal, intensity_minutes_weekly,
-    intensity_minutes_weekly_goal -- as returned by both
-    garmin_sync.sync_daily_metrics() and llm_engine.get_metrics_row()) as
-    a quick ✅/⚠️ checklist, so Telegram shows exactly what's known/missing
-    for today without anyone needing to check the logs or the DB.
+    Render a daily_metrics sqlite3.Row as a quick ✅/⚠️ checklist adapted to
+    the athlete's Garmin watch capabilities (e.g., showing Training Readiness
+    and Acute Load on a Forerunner 965 while hiding unsupported watch metrics
+    on a Forerunner 165 and surfacing Sleep duration, Overnight HRV ms, peak
+    HR/stress clock times, Body Battery range, and VO2 Max).
     """
     if row is None:
         return "⚠️ No metrics synced for today yet -- run /dataupdate first."
 
-    (
-        _date,
-        *simple_values,
-        bb_charged,
-        bb_drained,
-        stress_avg,
-        stress_max,
-        steps,
-        steps_goal,
-        im_weekly,
-        im_weekly_goal,
-    ) = row
+    def _get(col):
+        try:
+            return row[col]
+        except (KeyError, IndexError):
+            return None
 
     lines = []
-    for (label, unit), value in zip(_SIMPLE_METRIC_FIELDS, simple_values, strict=False):
-        if value is None:
-            lines.append(f"⚠️ {label}: not available")
-        else:
-            lines.append(f"✅ {label}: {value}{unit}")
 
-    if bb_charged is None and bb_drained is None:
+    rhr = _get("rhr")
+    hr_max = _get("hr_max")
+    hr_max_time = _get("hr_max_time")
+    if rhr is None and hr_max is None:
+        lines.append("⚠️ Heart Rate: not available")
+    else:
+        hr_parts = []
+        if rhr is not None:
+            hr_parts.append(f"RHR {rhr} bpm")
+        if hr_max is not None:
+            peak = f"max {hr_max} bpm" + (f" at {hr_max_time}" if hr_max_time else "")
+            hr_parts.append(peak)
+        lines.append(f"✅ Heart Rate: {', '.join(hr_parts)}")
+
+    if llm_engine.device_supports(device, "hrv_status_capable") or _get("hrv_last_night_avg") is not None:
+        hrv_avg = _get("hrv_last_night_avg")
+        hrv_status = _get("hrv_status")
+        if hrv_avg is None and not hrv_status:
+            lines.append("⚠️ HRV: not available")
+        else:
+            hrv_parts = []
+            if hrv_avg is not None:
+                hrv_parts.append(f"{hrv_avg} ms overnight")
+            if hrv_status:
+                hrv_parts.append(hrv_status)
+            lines.append(f"✅ HRV: {' · '.join(hrv_parts)}")
+
+    sleep_score = _get("sleep_score")
+    sleep_mins = _get("sleep_duration_mins")
+    if sleep_score is None and sleep_mins is None:
+        lines.append("⚠️ Sleep: not available")
+    else:
+        sleep_parts = []
+        if sleep_score is not None:
+            sleep_parts.append(f"Score {sleep_score}")
+        if sleep_mins is not None:
+            sleep_parts.append(llm_engine._format_minutes(sleep_mins))
+        if _get("sleep_start_local") and _get("sleep_end_local"):
+            sleep_parts.append(f"({_get('sleep_start_local')}–{_get('sleep_end_local')})")
+        lines.append(f"✅ Sleep: {' · '.join(sleep_parts)}")
+
+    if llm_engine.device_supports(device, "training_readiness_capable") or _get("training_readiness") is not None:
+        val = _get("training_readiness")
+        lines.append(
+            f"✅ Training Readiness: {val}" if val is not None else "⚠️ Training Readiness: not available"
+        )
+    if llm_engine.device_supports(device, "acute_load_capable") or _get("acute_load") is not None:
+        val = _get("acute_load")
+        lines.append(f"✅ Acute Load: {val}" if val is not None else "⚠️ Acute Load: not available")
+    if llm_engine.device_supports(device, "training_readiness_capable") or _get("dsw_prompt") is not None:
+        val = _get("dsw_prompt")
+        lines.append(
+            f"✅ Readiness Feedback: {val}" if val is not None else "⚠️ Readiness Feedback: not available"
+        )
+
+    bb_charged = _get("body_battery_charged")
+    bb_drained = _get("body_battery_drained")
+    bb_high = _get("body_battery_highest")
+    bb_low = _get("body_battery_lowest")
+    if bb_charged is None and bb_drained is None and bb_high is None:
         lines.append("⚠️ Body Battery: not available")
     else:
-        lines.append(f"✅ Body Battery: +{bb_charged} charged / -{bb_drained} drained")
+        bb_parts = []
+        if bb_low is not None and bb_high is not None:
+            bb_parts.append(f"{bb_low}–{bb_high}")
+        if bb_charged is not None or bb_drained is not None:
+            bb_parts.append(f"+{bb_charged} / -{bb_drained}")
+        lines.append(f"✅ Body Battery: {' · '.join(bb_parts)}")
 
+    stress_avg = _get("stress_avg")
+    stress_max = _get("stress_max")
+    stress_max_time = _get("stress_max_time")
     if stress_avg is None and stress_max is None:
         lines.append("⚠️ Stress: not available")
     else:
-        lines.append(f"✅ Stress: avg {stress_avg}, max {stress_max}")
+        peak = f"max {stress_max}" + (f" at {stress_max_time}" if stress_max_time else "")
+        lines.append(f"✅ Stress: avg {stress_avg}, {peak}")
 
+    steps = _get("steps")
+    steps_goal = _get("steps_goal")
     if steps is None:
         lines.append("⚠️ Steps: not available")
     else:
         lines.append(f"✅ Steps: {steps} / {steps_goal} goal")
 
+    im_weekly = _get("intensity_minutes_weekly")
+    im_weekly_goal = _get("intensity_minutes_weekly_goal")
     if im_weekly is None:
         lines.append("⚠️ Intensity Minutes (week): not available")
     else:
         lines.append(f"✅ Intensity Minutes (week): {im_weekly} / {im_weekly_goal} goal")
+
+    if _get("calories_active") is not None:
+        lines.append(f"✅ Active Calories: {_get('calories_active')} kcal")
+    if _get("vo2max_running") is not None:
+        lines.append(f"✅ VO2 Max (Run): {_get('vo2max_running')}")
 
     return "\n".join(lines)
 
@@ -173,22 +225,24 @@ def _resolve_and_format(date_str: str) -> tuple:
     """
     Resolve the effective date for date_str -- falling back to the most
     recent earlier day that actually has data, via
-    llm_engine.resolve_metrics_date() -- and render its checklist.
-    Returns (header_text, checklist_text, effective_date_or_None). Used by
-    /dataupdate, /dsw, and /swap so all three agree on what "today's data"
-    means when today genuinely hasn't synced yet (e.g. queried before the
-    watch has uploaded overnight sleep/HRV/readiness).
+    llm_engine.resolve_metrics_date() -- and render its capability-aware
+    checklist. Returns (header_text, checklist_text, effective_date_or_None).
     """
+    device = llm_engine.get_device_profile()
     effective_date = llm_engine.resolve_metrics_date(date_str)
     row = llm_engine.get_metrics_row(effective_date) if effective_date else None
-    checklist = _format_metrics_checklist(row)
+    checklist = _format_metrics_checklist(row, device=device)
+    watch_tag = f" ({device['display_name']})" if device and device.get("display_name") else ""
 
     if effective_date is None:
         header = "No metrics have ever been synced."
     elif effective_date == date_str:
-        header = f"Metrics for {date_str}:"
+        header = f"Metrics for {date_str}{watch_tag}:"
     else:
-        header = f"{date_str} hasn't synced yet -- showing most recent available ({effective_date}):"
+        header = (
+            f"{date_str} hasn't synced yet -- showing most recent available "
+            f"({effective_date}){watch_tag}:"
+        )
 
     return header, checklist, effective_date
 

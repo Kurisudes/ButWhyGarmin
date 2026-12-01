@@ -1,13 +1,12 @@
 """
 llm_engine.py
 
-LLM orchestration layer. Reads structured data out of SQLite, formats it
-into a plain-text prompt (never raw JSON), and sends it to Google Gemini
-for physiological interpretation.
+LLM orchestration layer. Reads structured data (and device capabilities) out
+of SQLite, formats it into a plain-text prompt (never raw JSON), and sends it
+to Google Gemini for physiological interpretation.
 
-Uses the `google-genai` SDK: a `genai.Client(api_key=...)` constructed once
-and reused, and `GenerateContentConfig` for the system instruction /
-sampling params.
+Uses the `google-genai` SDK with fast per-model failover across
+`GEMINI_FALLBACK_MODELS` on transient capacity/rate-limit spikes (503/504/429).
 """
 
 import datetime as dt
@@ -23,7 +22,24 @@ from garmin_sync import PR_TYPE_LABELS
 
 logger = logging.getLogger(__name__)
 
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DEFAULT_FALLBACK_MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash")
+FALLBACK_MODELS = tuple(
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", ",".join(DEFAULT_FALLBACK_MODELS)).split(",")
+    if m.strip()
+)
+# HTTP status codes that warrant trying the next model in the fallback chain
+# (transient capacity/rate-limit spikes or retired model IDs).
+_FAILOVER_STATUS_CODES = {404, 429, 500, 502, 503, 504}
+
+
+def _is_transient_transport_error(exc: Exception) -> bool:
+    """True for network/timeout exceptions (e.g. httpx2.ReadTimeout) that should trigger failover."""
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__.lower()
+    return any(tok in name for tok in ("timeout", "connecterror", "networkerror", "remoteprotocol"))
 
 SYSTEM_PROMPT = (
     "You are an expert exercise physiologist. Use the provided metrics to "
@@ -32,6 +48,17 @@ SYSTEM_PROMPT = (
 )
 
 _client = None
+
+
+def _model_chain() -> list[str]:
+    """Return the deduplicated ordered list of models to try (primary first)."""
+    seen: set[str] = set()
+    chain: list[str] = []
+    for name in (MODEL, *FALLBACK_MODELS):
+        if name and name not in seen:
+            seen.add(name)
+            chain.append(name)
+    return chain
 
 
 def _get_client() -> genai.Client:
@@ -44,7 +71,16 @@ def _get_client() -> genai.Client:
                 "GEMINI_API_KEY not found in OS Keychain or environment. "
                 "Run `python secrets_store.py setup` to configure it securely."
             )
-        _client = genai.Client(api_key=api_key)
+        # Fail fast per model (attempts=1) so ask_llm() can immediately fail
+        # over to the next model in _model_chain() instead of blocking ~45s
+        # retrying a single overloaded model with exponential backoff.
+        _client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=15_000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
     return _client
 
 
@@ -67,40 +103,156 @@ def _format_seconds(value) -> str:
     return f"{minutes}:{seconds:02d}"
 
 
-def _format_body_battery(charged, drained) -> str:
-    if charged is None and drained is None:
+def _format_minutes(value) -> str:
+    if value is None:
         return "Not available"
-    return f"+{_fmt(charged)} charged / -{_fmt(drained)} drained"
+    total = int(round(value))
+    hours, mins = divmod(total, 60)
+    if hours:
+        return f"{hours}h {mins:02d}m"
+    return f"{mins}m"
+
+
+def _format_body_battery(charged, drained, highest=None, lowest=None) -> str:
+    parts = []
+    if highest is not None or lowest is not None:
+        parts.append(f"range {_fmt(lowest)}–{_fmt(highest)}")
+    if charged is not None or drained is not None:
+        parts.append(f"+{_fmt(charged)} charged / -{_fmt(drained)} drained")
+    return ", ".join(parts) if parts else "Not available"
+
+
+def _format_sleep_summary(row) -> str:
+    parts = []
+    if row["sleep_score"] is not None:
+        parts.append(f"score {row['sleep_score']}/100")
+    if row["sleep_duration_mins"] is not None:
+        parts.append(_format_minutes(row["sleep_duration_mins"]))
+    if row["sleep_start_local"] and row["sleep_end_local"]:
+        parts.append(f"{row['sleep_start_local']}–{row['sleep_end_local']}")
+    stages = []
+    for key, label in (
+        ("sleep_deep_mins", "deep"),
+        ("sleep_light_mins", "light"),
+        ("sleep_rem_mins", "REM"),
+        ("sleep_awake_mins", "awake"),
+    ):
+        if row[key] is not None:
+            stages.append(f"{label} {_format_minutes(row[key])}")
+    if stages:
+        parts.append(f"({', '.join(stages)})")
+    return " ".join(parts) if parts else "Not available"
+
+
+def _format_hrv_summary(row) -> str:
+    parts = []
+    if row["hrv_last_night_avg"] is not None:
+        parts.append(f"overnight avg {row['hrv_last_night_avg']} ms")
+    if row["hrv_weekly_avg"] is not None:
+        parts.append(f"7d avg {row['hrv_weekly_avg']} ms")
+    if row["hrv_status"]:
+        parts.append(f"status {row['hrv_status']}")
+    if row["hrv_feedback"]:
+        parts.append(f"({row['hrv_feedback'].replace('_', ' ').title()})")
+    return ", ".join(parts) if parts else "Not available"
+
+
+def _format_hr_range(row) -> str:
+    parts = [f"RHR {_fmt(row['rhr'], ' bpm')}"]
+    if row["hr_min"] is not None:
+        parts.append(f"min {row['hr_min']} bpm")
+    if row["hr_max"] is not None:
+        peak_time = f" at {row['hr_max_time']}" if row["hr_max_time"] else ""
+        parts.append(f"max {row['hr_max']} bpm{peak_time}")
+    return ", ".join(parts)
+
+
+def _format_stress_summary(row) -> str:
+    if row["stress_avg"] is None and row["stress_max"] is None:
+        return "Not available"
+    peak_time = f" at {row['stress_max_time']}" if row["stress_max_time"] else ""
+    base = f"avg {_fmt(row['stress_avg'])}, max {_fmt(row['stress_max'])}{peak_time}"
+    zones = []
+    for key, label in (
+        ("stress_rest_mins", "rest"),
+        ("stress_low_mins", "low"),
+        ("stress_medium_mins", "med"),
+        ("stress_high_mins", "high"),
+    ):
+        if row[key] is not None:
+            zones.append(f"{label} {_format_minutes(row[key])}")
+    return f"{base} ({', '.join(zones)})" if zones else base
+
+
+def _format_activity_line(act) -> str:
+    when = f"{act['date']} {act['start_time']}" if act["start_time"] else act["date"]
+    label = (
+        f"{act['name']} ({act['type']})"
+        if act["name"] and act["type"] and act["name"].lower() != act["type"].replace("_", " ").lower()
+        else (act["name"] or _fmt(act["type"]))
+    )
+    parts = [when, label, _fmt(act["duration_mins"], " min")]
+    if act["distance_km"]:
+        parts.append(f"{act['distance_km']} km")
+    if act["avg_hr"] is not None:
+        hr_str = f"HR {act['avg_hr']}" + (f"/{act['max_hr']}" if act["max_hr"] is not None else "") + " bpm"
+        parts.append(hr_str)
+    if act["calories"] is not None:
+        parts.append(f"{act['calories']} kcal")
+    if act["elevation_gain_m"]:
+        parts.append(f"+{act['elevation_gain_m']}m elev")
+    parts.append(f"Aerobic TE: {_fmt(act['aerobic_te'])}")
+    parts.append(f"Anaerobic TE: {_fmt(act['anaerobic_te'])}")
+    if act["training_load"] is not None:
+        parts.append(f"Load: {act['training_load']}")
+    return " | ".join(parts)
 
 
 # Kept in sync with garmin_sync._METRIC_COLUMNS -- excludes steps_goal and
 # intensity_minutes_weekly_goal (static weekly targets, populated even on
-# an otherwise-empty day; see the comment there).
+# an otherwise-empty day).
 _METRIC_COLUMNS = (
     "rhr",
     "hrv_status",
+    "hrv_last_night_avg",
     "sleep_score",
+    "sleep_duration_mins",
     "training_readiness",
     "acute_load",
     "dsw_prompt",
     "body_battery_charged",
     "body_battery_drained",
+    "body_battery_highest",
     "stress_avg",
     "stress_max",
     "steps",
     "intensity_minutes_weekly",
+    "hr_max",
+    "calories_active",
 )
 
 
+def get_device_profile(db_path: str = DB_PATH) -> dict | None:
+    """Return the primary synced Garmin device & capability flags, or None."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM device_profile ORDER BY is_primary DESC, updated_at DESC LIMIT 1"
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def device_supports(device: dict | None, capability: str) -> bool:
+    """True if `device` supports `capability` (fails open when device is unknown)."""
+    if not device:
+        return True
+    flag = device.get(capability)
+    if flag is None:
+        return True
+    return bool(flag)
+
+
 def get_metrics_row(date_str: str, db_path: str = DB_PATH):
-    """
-    Return the raw daily_metrics row for date_str (a sqlite3.Row, column
-    order: date, rhr, hrv_status, sleep_score, training_readiness,
-    acute_load, dsw_prompt), or None if nothing has been synced yet.
-    Exposed separately from build_daily_context so callers (e.g. the
-    Telegram bot) can show a quick data-availability checklist without
-    building the full LLM prompt.
-    """
+    """Return the raw daily_metrics sqlite3.Row for date_str, or None."""
     with get_connection(db_path) as conn:
         return conn.execute(
             "SELECT * FROM daily_metrics WHERE date = ?", (date_str,)
@@ -113,12 +265,6 @@ def resolve_metrics_date(requested_date: str, db_path: str = DB_PATH):
     itself if it has at least one populated metric, otherwise the most
     recent earlier date that does, otherwise None if nothing has ever
     synced.
-
-    Garmin only computes RHR/HRV/sleep/readiness for a day *after* that
-    night's sleep ends -- querying "today" before the watch has synced
-    (e.g. just after midnight, or before waking up) legitimately returns
-    an all-NULL row. Falling back to the last real reading (usually
-    yesterday's) is far more useful than a wall of "not available".
     """
     row = get_metrics_row(requested_date, db_path)
     if row is not None and any(row[col] is not None for col in _METRIC_COLUMNS):
@@ -148,13 +294,30 @@ def get_upcoming_races(db_path: str = DB_PATH, as_of: str = None):
         ).fetchall()
 
 
+def _device_context_lines(device: dict | None) -> list[str]:
+    if not device:
+        return []
+    name = device.get("display_name") or "Garmin Device"
+    unsupported = []
+    if not device_supports(device, "training_readiness_capable"):
+        unsupported.append("Training Readiness")
+    if not device_supports(device, "acute_load_capable"):
+        unsupported.append("Acute Load")
+    if not device_supports(device, "training_status_capable"):
+        unsupported.append("Training Status")
+    if unsupported:
+        return [
+            f"Watch Model: {name} (does not natively compute {', '.join(unsupported)}; "
+            "assess readiness from Sleep, HRV, RHR, Body Battery, Stress, VO2 Max, and recent activities)"
+        ]
+    return [f"Watch Model: {name}"]
+
+
 def build_daily_context(date_str: str, db_path: str = DB_PATH) -> str:
     """
     Query the most recent daily_metrics row available on or before
-    date_str (see resolve_metrics_date) plus recent activity history, and
-    format it into a structured text block for the LLM. Deliberately not
-    JSON -- the system prompt asks Gemini to reason over the data, and
-    plain labeled text keeps that reasoning grounded and auditable.
+    date_str (see resolve_metrics_date) plus device profile and recent
+    activity history, and format it into a structured text block for Gemini.
     """
     effective_date = resolve_metrics_date(date_str, db_path)
     if effective_date is None:
@@ -163,13 +326,14 @@ def build_daily_context(date_str: str, db_path: str = DB_PATH) -> str:
             "run /dataupdate first."
         )
 
+    device = get_device_profile(db_path)
     metrics = get_metrics_row(effective_date, db_path)
     with get_connection(db_path) as conn:
         recent_activities = conn.execute(
             """
-            SELECT date, type, duration_mins, aerobic_te, anaerobic_te
+            SELECT *
             FROM activities
-            ORDER BY date DESC
+            ORDER BY date DESC, activity_id DESC
             LIMIT 7
             """
         ).fetchall()
@@ -179,31 +343,55 @@ def build_daily_context(date_str: str, db_path: str = DB_PATH) -> str:
         if effective_date == date_str
         else f" (most recent available -- {date_str} hasn't synced yet)"
     )
+
     lines = [
+        *_device_context_lines(device),
         f"Date: {metrics['date']}{date_note}",
+        f"Heart Rate: {_format_hr_range(metrics)}",
         f"Resting Heart Rate: {_fmt(metrics['rhr'], ' bpm')}",
-        f"HRV Status: {_fmt(metrics['hrv_status'])}",
+        f"HRV: {_format_hrv_summary(metrics)}",
         f"Sleep Score: {_fmt(metrics['sleep_score'])}",
-        f"Training Readiness: {_fmt(metrics['training_readiness'])}",
-        f"Acute Training Load: {_fmt(metrics['acute_load'])}",
-        f"Garmin Readiness Feedback: {_fmt(metrics['dsw_prompt'])}",
-        f"Body Battery: {_format_body_battery(metrics['body_battery_charged'], metrics['body_battery_drained'])}",
-        f"Stress (0-100 scale): avg {_fmt(metrics['stress_avg'])}, max {_fmt(metrics['stress_max'])}",
-        f"Steps: {_fmt(metrics['steps'])} / {_fmt(metrics['steps_goal'], ' goal')}",
-        f"Intensity Minutes (week-to-date): {_fmt(metrics['intensity_minutes_weekly'])} / "
-        f"{_fmt(metrics['intensity_minutes_weekly_goal'], ' goal')}",
-        "",
-        "Last 7 logged activities (most recent first):",
     ]
+    if metrics["sleep_duration_mins"] is not None:
+        lines.append(f"Sleep Details: {_format_sleep_summary(metrics)}")
+
+    if device_supports(device, "training_readiness_capable") or metrics["training_readiness"] is not None:
+        lines.append(f"Training Readiness: {_fmt(metrics['training_readiness'])}")
+    if device_supports(device, "acute_load_capable") or metrics["acute_load"] is not None:
+        lines.append(f"Acute Training Load: {_fmt(metrics['acute_load'])}")
+    if device_supports(device, "training_readiness_capable") or metrics["dsw_prompt"] is not None:
+        lines.append(f"Garmin Readiness Feedback: {_fmt(metrics['dsw_prompt'])}")
+
+    lines.extend(
+        [
+            f"Body Battery: {_format_body_battery(metrics['body_battery_charged'], metrics['body_battery_drained'], metrics['body_battery_highest'], metrics['body_battery_lowest'])}",
+            f"Stress (0-100 scale): {_format_stress_summary(metrics)}",
+            f"Steps: {_fmt(metrics['steps'])} / {_fmt(metrics['steps_goal'], ' goal')}",
+            f"Intensity Minutes (week-to-date): {_fmt(metrics['intensity_minutes_weekly'])} / "
+            f"{_fmt(metrics['intensity_minutes_weekly_goal'], ' goal')}",
+        ]
+    )
+
+    if metrics["calories_total"] is not None or metrics["calories_active"] is not None:
+        lines.append(
+            f"Calories: {_fmt(metrics['calories_total'], ' total')} "
+            f"({_fmt(metrics['calories_active'], ' active')})"
+        )
+    if metrics["vo2max_running"] is not None:
+        lines.append(f"VO2 Max (Running): {metrics['vo2max_running']} mL/kg/min")
+    if metrics["respiration_avg"] is not None:
+        lines.append(f"Respiration (avg): {metrics['respiration_avg']} brpm")
+    if metrics["spo2_avg"] is not None:
+        lines.append(f"SpO2 (avg): {metrics['spo2_avg']}%")
+    if metrics["floors_ascended"] is not None:
+        lines.append(f"Floors Ascended: {metrics['floors_ascended']}")
+
+    lines.append("")
+    lines.append("Last 7 logged activities (most recent first):")
 
     if recent_activities:
         for act in recent_activities:
-            lines.append(
-                f"  - {act['date']} | {_fmt(act['type'])} | "
-                f"{_fmt(act['duration_mins'], ' min')} | "
-                f"Aerobic TE: {_fmt(act['aerobic_te'])} | "
-                f"Anaerobic TE: {_fmt(act['anaerobic_te'])}"
-            )
+            lines.append(f"  - {_format_activity_line(act)}")
     else:
         lines.append("  Not available")
 
@@ -213,16 +401,15 @@ def build_daily_context(date_str: str, db_path: str = DB_PATH) -> str:
 def build_full_context(db_path: str = DB_PATH, days: int = 30, activity_limit: int = 30) -> str:
     """
     Broader history for open-ended questions ("how has my sleep trended",
-    "what's my running PR") -- build_daily_context only covers one day
-    plus 7 activities, which isn't enough to answer questions about
-    trends or the athlete's full training picture.
+    "what time was my highest heart rate", "what's my running PR").
     """
+    device = get_device_profile(db_path)
     with get_connection(db_path) as conn:
         metrics_rows = conn.execute(
             "SELECT * FROM daily_metrics ORDER BY date DESC LIMIT ?", (days,)
         ).fetchall()
         activity_rows = conn.execute(
-            "SELECT * FROM activities ORDER BY date DESC LIMIT ?", (activity_limit,)
+            "SELECT * FROM activities ORDER BY date DESC, activity_id DESC LIMIT ?", (activity_limit,)
         ).fetchall()
         race_row = conn.execute(
             "SELECT * FROM race_predictions ORDER BY date DESC LIMIT 1"
@@ -233,24 +420,42 @@ def build_full_context(db_path: str = DB_PATH, days: int = 30, activity_limit: i
     if not metrics_rows and not activity_rows:
         return "No data has been synced yet. Data is missing -- run /dataupdate first."
 
-    lines = [f"Daily wellness metrics, last {len(metrics_rows)} days (most recent first):"]
+    show_readiness = device_supports(device, "training_readiness_capable") or any(
+        m["training_readiness"] is not None for m in metrics_rows
+    )
+    show_acute = device_supports(device, "acute_load_capable") or any(
+        m["acute_load"] is not None for m in metrics_rows
+    )
+
+    lines = [
+        *_device_context_lines(device),
+        f"Daily wellness metrics, last {len(metrics_rows)} days (most recent first):",
+    ]
     for m in metrics_rows:
-        lines.append(
-            f"  {m['date']}: RHR {_fmt(m['rhr'], ' bpm')}, HRV {_fmt(m['hrv_status'])}, "
-            f"Sleep {_fmt(m['sleep_score'])}, Readiness {_fmt(m['training_readiness'])}, "
-            f"Acute Load {_fmt(m['acute_load'])}, Body Battery "
-            f"{_format_body_battery(m['body_battery_charged'], m['body_battery_drained'])}, "
-            f"Stress avg {_fmt(m['stress_avg'])}, Steps {_fmt(m['steps'])}, "
-            f"Readiness Feedback: {_fmt(m['dsw_prompt'])}"
+        parts = [f"HR: {_format_hr_range(m)}"]
+        parts.append(f"HRV: {_format_hrv_summary(m)}")
+        parts.append(f"Sleep: {_format_sleep_summary(m)}")
+        if show_readiness:
+            parts.append(f"Readiness {_fmt(m['training_readiness'])}")
+            if m["dsw_prompt"]:
+                parts.append(f"Feedback: {m['dsw_prompt']}")
+        if show_acute:
+            parts.append(f"Acute Load {_fmt(m['acute_load'])}")
+        parts.append(
+            f"Body Battery {_format_body_battery(m['body_battery_charged'], m['body_battery_drained'], m['body_battery_highest'], m['body_battery_lowest'])}"
         )
+        parts.append(f"Stress {_format_stress_summary(m)}")
+        parts.append(f"Steps {_fmt(m['steps'])}")
+        if m["calories_active"] is not None:
+            parts.append(f"Active kcal {m['calories_active']}")
+        if m["vo2max_running"] is not None:
+            parts.append(f"VO2Max {m['vo2max_running']}")
+        lines.append(f"  {m['date']}: " + "; ".join(parts))
 
     lines.append("")
     lines.append(f"Logged activities, last {len(activity_rows)} (most recent first):")
     for a in activity_rows:
-        lines.append(
-            f"  {a['date']} | {_fmt(a['type'])} | {_fmt(a['duration_mins'], ' min')} | "
-            f"Aerobic TE {_fmt(a['aerobic_te'])} | Anaerobic TE {_fmt(a['anaerobic_te'])}"
-        )
+        lines.append(f"  {_format_activity_line(a)}")
 
     lines.append("")
     if race_row:
@@ -316,51 +521,101 @@ def answer_question(question: str, db_path: str = DB_PATH) -> str:
 
 
 def ask_llm(user_prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
-    """Send a structured prompt to Gemini and return its plain-text reply."""
-    client = _get_client()
-    try:
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                temperature=0.3,
-            ),
-        )
-    except errors.ClientError as exc:
-        if exc.code == 429:
-            logger.exception("Gemini rate limit hit")
-            return "The coaching model is rate-limited right now -- try again shortly."
-        logger.exception("Gemini client error")
-        return f"Sorry, the coaching model rejected the request ({exc.code})."
-    except errors.ServerError as exc:
-        logger.exception("Gemini server error")
-        return f"Sorry, the coaching model is having issues right now ({exc.code})."
-    except errors.APIError as exc:
-        logger.exception("Gemini API error")
-        return f"Sorry, the coaching model returned an error ({exc.code})."
+    """
+    Send a structured prompt to Gemini and return its plain-text reply.
 
-    text = (response.text or "").strip()
-    return text or "The model didn't return a text response."
+    Automatically fails over across `_model_chain()` on transient server/quota
+    errors (503/504/500/429) or retired model IDs (404), avoiding long stalls
+    when a single Flash tier experiences a demand spike.
+    """
+    client = _get_client()
+    models = _model_chain()
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        temperature=0.3,
+    )
+
+    last_exc: Exception | None = None
+    for idx, model_name in enumerate(models):
+        has_next = idx + 1 < len(models)
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=user_prompt,
+                config=config,
+            )
+        except errors.APIError as exc:
+            last_exc = exc
+            if exc.code in _FAILOVER_STATUS_CODES and has_next:
+                logger.warning(
+                    "Model %s returned %s; falling back to %s",
+                    model_name,
+                    exc.code,
+                    models[idx + 1],
+                )
+                continue
+            break
+        except Exception as exc:
+            if not _is_transient_transport_error(exc):
+                raise
+            last_exc = exc
+            if has_next:
+                logger.warning(
+                    "Model %s timed out / network error (%s); falling back to %s",
+                    model_name,
+                    type(exc).__name__,
+                    models[idx + 1],
+                )
+                continue
+            break
+
+        text = (response.text or "").strip()
+        if idx > 0:
+            logger.info("Gemini request succeeded via fallback model %s", model_name)
+        return text or "The model didn't return a text response."
+
+    assert last_exc is not None
+    if isinstance(last_exc, errors.ClientError):
+        if last_exc.code == 429:
+            logger.exception("Gemini rate limit hit", exc_info=last_exc)
+            return "The coaching model is rate-limited right now -- try again shortly."
+        logger.exception("Gemini client error", exc_info=last_exc)
+        return f"Sorry, the coaching model rejected the request ({last_exc.code})."
+    if isinstance(last_exc, errors.ServerError):
+        logger.exception("Gemini server error", exc_info=last_exc)
+        return f"Sorry, the coaching model is having issues right now ({last_exc.code})."
+    if isinstance(last_exc, errors.APIError):
+        logger.exception("Gemini API error", exc_info=last_exc)
+        return f"Sorry, the coaching model returned an error ({last_exc.code})."
+    logger.exception("Gemini request timed out or failed over network", exc_info=last_exc)
+    return "Sorry, the coaching model timed out -- try again shortly."
 
 
 def explain_dsw(date_str: str, db_path: str = DB_PATH) -> str:
     """
-    Ask Gemini to explain the physiological reasoning behind today's Garmin
-    Daily Suggested Workout. Garmin doesn't expose the DSW text itself via
-    API, so the prompt is explicit that "Garmin Readiness Feedback" is the
-    underlying signal DSW is generated from, not the DSW prescription
-    itself -- keeps the model from claiming it read a workout it didn't.
+    Ask Gemini to explain today's physiological readiness and workout guidance.
+    Adapts automatically depending on whether the athlete's watch provides
+    Garmin Training Readiness or not.
     """
+    device = get_device_profile(db_path)
     context = build_daily_context(date_str, db_path)
-    prompt = (
-        f"{context}\n\n"
-        "Explain the physiological reasoning behind today's Daily Suggested "
-        "Workout. Note: the exact DSW text isn't available here -- reason "
-        "from the 'Garmin Readiness Feedback' line and the other metrics "
-        "above, which is the underlying signal Garmin's suggestion is based on."
-    )
-    return ask_llm(prompt)
+    if device_supports(device, "training_readiness_capable"):
+        guidance = (
+            "Explain the physiological reasoning behind today's Daily Suggested "
+            "Workout. Note: the exact DSW text isn't available here -- reason "
+            "from the 'Garmin Readiness Feedback' line and the other metrics "
+            "above, which is the underlying signal Garmin's suggestion is based on."
+        )
+    else:
+        guidance = (
+            "Evaluate the athlete's physiological readiness for training today and "
+            "explain what kind of workout intensity (recovery, easy aerobic, "
+            "moderate, or quality/threshold) fits best. Note: this watch does not "
+            "compute Garmin's Training Readiness score, so synthesize readiness "
+            "directly from sleep (score, duration, stages), overnight HRV, RHR, "
+            "Body Battery, stress, and the recent activities above."
+        )
+    return ask_llm(f"{context}\n\n{guidance}")
 
 
 def swap_workout(requested_activity: str, date_str: str, db_path: str = DB_PATH) -> str:
@@ -369,8 +624,8 @@ def swap_workout(requested_activity: str, date_str: str, db_path: str = DB_PATH)
     prompt = (
         f"{context}\n\n"
         f"The athlete wants to substitute today's plan with: {requested_activity}. "
-        "Using the training status above, calculate an equivalent workout for "
-        f"'{requested_activity}' that matches the intended training stimulus "
-        "(duration, intensity, and target training effect)."
+        "Using the recovery and training data above, calculate an equivalent workout for "
+        f"'{requested_activity}' that matches the appropriate training stimulus "
+        "(duration, intensity, heart-rate guidance, and target training effect)."
     )
     return ask_llm(prompt)

@@ -43,11 +43,18 @@ You:  /ask how has my resting heart rate trended this month?
 
 Also in the box:
 
+- **Automatic watch capability detection.** Reads your watch's official Garmin capability flags on sync
+  (works generically across Forerunner 965, Forerunner 165, Fenix, Venu, and multi-device setups),
+  automatically skipping unsupported endpoints and adapting Telegram, Gemini prompts, and the web UI.
 - **Fallback to the last real data.** Garmin only computes HRV/sleep/readiness after you wake up, so
   "today" is often empty early in the day. The bot automatically uses the most recent day that has data
   and tells you so.
+- **Resilient Gemini failover.** Fast per-model timeout and automatic failover across
+  `GEMINI_FALLBACK_MODELS` whenever a Gemini tier hits a `503`/`504`/`429` spike or read timeout.
 - **Grounded answers.** Data is passed to the LLM as labelled plain text and the system prompt forbids
   inventing missing values.
+- **Localhost web dashboard (`web_dashboard.py`).** Browse metrics, interactive SVG trend charts,
+  activities, PRs, race predictions, prompt context, and Gemini coaching directly in your browser.
 - `export_garmin.py` – bulk-export (almost) everything the Garmin API exposes into JSON files, handy as
   raw material for your own analysis or training-plan work.
 - `push_workouts.py` – example script that builds structured workouts with heart-rate targets and
@@ -102,7 +109,8 @@ python secrets_store.py clear           # remove all stored secrets from OS Keyc
 | `TELEGRAM_BOT_TOKEN` | yes (Keychain or env) | Create a bot with [@BotFather](https://t.me/BotFather). |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | **strongly recommended** | Comma-separated Telegram chat IDs that may use the bot. |
 | `GEMINI_API_KEY` | yes (Keychain or env) | Get one at [Google AI Studio](https://aistudio.google.com/apikey). |
-| `GEMINI_MODEL` | no | Default `gemini-3.5-flash`. |
+| `GEMINI_MODEL` | no | Default `gemini-3.5-flash-lite`. |
+| `GEMINI_FALLBACK_MODELS` | no | Comma-separated fallback models tried automatically on timeouts or `503`/`504`/`429`/`404` spikes (default `gemini-3.1-flash-lite,gemini-3.5-flash,gemini-3.8-flash`). |
 | `DATABASE_PATH` | no | Default `garmin_data.db`. |
 | `LOG_LEVEL`, `LOG_FILE` | no | Default `INFO` and `bot.log` (rotating, 5 MB × 3). Empty `LOG_FILE` = console only. |
 
@@ -127,21 +135,29 @@ This bot handles personal health data. Please read this before exposing it:
 ## Architecture
 
 ```
-main.py          Telegram handlers, allowlist, progress/status formatting
-garmin_sync.py   Garmin Connect -> SQLite (delta sync, defensive parsing)
-db_setup.py      SQLite schema, migrations, connection helper
-llm_engine.py    SQLite -> plain-text context -> Gemini
+main.py          Telegram handlers, allowlist, capability-aware checklists
+web_dashboard.py Localhost-only (127.0.0.1) HTTP server + JSON API
+web/             Static dashboard UI (index.html, styles.css, app.js)
+secrets_store.py OS Keychain (keyring) secret resolver + interactive setup CLI
+garmin_sync.py   Garmin Connect -> SQLite (device capabilities, delta sync, intraday peaks)
+db_setup.py      SQLite schema, idempotent migrations, connection helper
+llm_engine.py    SQLite -> plain-text context -> Gemini (with automatic model failover)
 export_garmin.py Standalone bulk JSON export (independent of the DB)
 push_workouts.py Standalone example: create + schedule structured workouts
 ```
+
+For full design details, schema migration rules, Garmin timestamp quirks, and a checklist for adding new metrics, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Design notes:
 
 - Garmin's API is unofficial and undocumented. Every field extraction in `garmin_sync.py` is defensive: a
   failure to parse one metric stores `NULL` and logs a warning instead of aborting the sync.
+- Watch capabilities (`Training Readiness`, `Acute Load`, `HRV`, `VO2 Max`, etc.) are detected generically
+  from Garmin's own device metadata (`device_profile`), not hardcoded by model name.
 - Garmin's actual "Daily Suggested Workout" text has no known API endpoint. `/dsw` therefore reasons
-  from the *readiness feedback* Garmin exposes (level, score, feedback code, recovery time) – the signal
-  the suggestion is generated from – and the prompt says so explicitly.
+  from Garmin's readiness feedback on watches that support it (e.g. Forerunner 965), or synthesizes
+  readiness directly from sleep, overnight HRV, RHR, Body Battery, stress, and recent activities on
+  watches that don't (e.g. Forerunner 165).
 - Personal-record `type_id`s are undocumented; only the confirmed running ones are labelled, the rest
   are kept raw and flagged to the LLM as "unlabeled".
 

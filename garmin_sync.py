@@ -1,18 +1,19 @@
 """
 garmin_sync.py
 
-Ingestion module: authenticates against Garmin Connect and performs a
-delta sync into the local SQLite database.
+Ingestion module: authenticates against Garmin Connect, inspects the user's
+registered Garmin watch capabilities (`device_profile`), and performs a
+capability-aware delta sync into the local SQLite database.
 
+  * Device profile & capabilities are synced from Garmin's own
+    `get_primary_training_device()` capability matrix, so unsupported
+    endpoints (e.g. Training Readiness / Acute Load on a Forerunner 165)
+    are skipped automatically without hardcoding watch models.
   * Activities are synced by walking the activity feed newest-first and
-    stopping as soon as an already-known activity_id is seen.
-  * Daily wellness metrics (RHR, HRV status, sleep score, training
-    readiness, acute load, readiness feedback) are refreshed for today's
-    date on every sync. Note: Garmin's actual "Daily Suggested Workout"
-    text has no documented API endpoint (confirmed by probing several
-    candidate paths -- all 404), so the `dsw_prompt` column stores a
-    readiness-feedback summary (level, score, feedback code, recovery
-    time) instead -- the real signal DSW is generated from.
+    stopping as soon as an already-enriched activity_id is seen.
+  * Daily wellness metrics capture both summary and high-signal intraday
+    aggregates (peak HR & peak stress clock times, sleep duration & stages,
+    overnight HRV ms, Body Battery high/low, calories, VO2 Max, etc.).
 
 All Garmin field extraction is defensive: python-garminconnect wraps an
 unofficial, undocumented API, and Garmin is free to reshape any response
@@ -38,7 +39,7 @@ except ImportError:  # pragma: no cover - defensive import for older/newer versi
     ) = Exception
 
 import secrets_store
-from db_setup import DB_PATH, get_connection
+from db_setup import DB_PATH, get_connection, init_db
 
 logger = logging.getLogger(__name__)
 
@@ -48,12 +49,6 @@ BATCH_SIZE = 25
 # (first-ever sync) can't turn into an unbounded loop against Garmin's API.
 MAX_ACTIVITIES_PER_SYNC = 500
 # How many recent days to check for missing daily_metrics on every sync.
-# Garmin only computes RHR/HRV/sleep/readiness for "today" *after* that
-# night's sleep ends, so a same-day sync legitimately gets an all-NULL
-# row -- without this, there'd be no real historical data to fall back to
-# (see llm_engine.resolve_metrics_date) until a day later. Each day is
-# only re-fetched if it's still missing real data, so this costs nothing
-# once the backlog is filled in.
 BACKFILL_DAYS = 7
 
 # Used to decide "does this day have real data" (skip re-fetching /
@@ -64,17 +59,38 @@ BACKFILL_DAYS = 7
 _METRIC_COLUMNS = (
     "rhr",
     "hrv_status",
+    "hrv_last_night_avg",
     "sleep_score",
+    "sleep_duration_mins",
     "training_readiness",
     "acute_load",
     "dsw_prompt",
     "body_battery_charged",
     "body_battery_drained",
+    "body_battery_highest",
     "stress_avg",
     "stress_max",
     "steps",
     "intensity_minutes_weekly",
+    "hr_max",
+    "calories_active",
 )
+
+# Maps Garmin's RegisteredDevices capability flag names -> device_profile columns.
+_DEVICE_CAPABILITY_MAP = {
+    "training_readiness_capable": "trainingReadinessCapable",
+    "training_status_capable": "trainingStatusCapable",
+    "acute_load_capable": "acuteTrainingLoadCapable",
+    "hrv_status_capable": "hrvStatusCapable",
+    "sleep_score_capable": "sleepScoreCapable",
+    "body_battery_capable": "bodyBatteryCapable",
+    "stress_capable": "allDayStressCapable",
+    "vo2max_run_capable": "vo2MaxRunCapable",
+    "vo2max_bike_capable": "vo2MaxBikeCapable",
+    "race_predictions_capable": "racePredictionsRunCapable",
+    "respiration_capable": "respirationCapable",
+    "pulse_ox_capable": "pulseOxSleepCapable",
+}
 
 
 class GarminSyncError(Exception):
@@ -114,38 +130,221 @@ def get_client() -> Garmin:
     return client
 
 
+def _safe_fetch(fn, *args, label: str):
+    try:
+        return fn(*args)
+    except Exception:
+        logger.exception("Failed to fetch %s from Garmin Connect", label)
+        return None
+
+
+def _supports(device: dict | None, capability: str) -> bool:
+    """
+    True if the user's device supports `capability`. Fails open (True) when
+    no device profile has been synced yet or the flag is unknown, so callers
+    remain backwards-compatible.
+    """
+    if not device:
+        return True
+    flag = device.get(capability)
+    if flag is None:
+        return True
+    return bool(flag)
+
+
+# --------------------------------------------------------------------------
+# Device profile & capabilities
+# --------------------------------------------------------------------------
+
+
+def _parse_device_profile(primary_payload: dict | None) -> dict | None:
+    """
+    Parse Garmin's `get_primary_training_device()` payload into a normalized
+    primary device + merged capability dict.
+
+    When an account has multiple active devices (e.g., a Forerunner watch plus
+    an Edge bike computer), the display name comes from the primary training or
+    wearable device while capability flags are OR-merged across active devices.
+    """
+    if not isinstance(primary_payload, dict):
+        return None
+
+    registered = [
+        d for d in (primary_payload.get("RegisteredDevices") or []) if isinstance(d, dict)
+    ]
+    if not registered:
+        return None
+
+    active = [
+        d for d in registered if (d.get("deviceStatus") or "active").lower() == "active"
+    ] or registered
+
+    primary_id = (primary_payload.get("PrimaryTrainingDevice") or {}).get("deviceId")
+    if primary_id is None:
+        for w in (primary_payload.get("WearableDevices") or {}).get("deviceWeights") or []:
+            if isinstance(w, dict) and w.get("primaryWearableDevice"):
+                primary_id = w.get("deviceId")
+                break
+
+    primary = next((d for d in active if d.get("deviceId") == primary_id), active[0])
+
+    caps: dict[str, int | None] = {}
+    for col, garmin_key in _DEVICE_CAPABILITY_MAP.items():
+        vals = [d.get(garmin_key) for d in active if garmin_key in d and d.get(garmin_key) is not None]
+        if vals:
+            caps[col] = 1 if any(bool(v) for v in vals) else 0
+        else:
+            caps[col] = None
+
+    return {
+        "device_id": primary.get("deviceId") or 0,
+        "display_name": (
+            primary.get("productDisplayName")
+            or primary.get("displayName")
+            or primary.get("deviceTypeSimpleName")
+            or "Garmin Device"
+        ),
+        "application_key": primary.get("applicationKey"),
+        "is_primary": 1,
+        **caps,
+        "updated_at": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def sync_device_profile(client: Garmin, db_path: str = DB_PATH) -> dict | None:
+    """Fetch and store the user's primary Garmin watch and its capability flags."""
+    payload = _safe_fetch(client.get_primary_training_device, label="primary training device")
+    profile = _parse_device_profile(payload)
+    if not profile:
+        return None
+
+    with get_connection(db_path) as conn:
+        conn.execute("UPDATE device_profile SET is_primary = 0")
+        conn.execute(
+            """
+            INSERT INTO device_profile (
+                device_id, display_name, application_key, is_primary,
+                training_readiness_capable, training_status_capable, acute_load_capable,
+                hrv_status_capable, sleep_score_capable, body_battery_capable,
+                stress_capable, vo2max_run_capable, vo2max_bike_capable,
+                race_predictions_capable, respiration_capable, pulse_ox_capable,
+                updated_at
+            )
+            VALUES (
+                :device_id, :display_name, :application_key, :is_primary,
+                :training_readiness_capable, :training_status_capable, :acute_load_capable,
+                :hrv_status_capable, :sleep_score_capable, :body_battery_capable,
+                :stress_capable, :vo2max_run_capable, :vo2max_bike_capable,
+                :race_predictions_capable, :respiration_capable, :pulse_ox_capable,
+                :updated_at
+            )
+            ON CONFLICT(device_id) DO UPDATE SET
+                display_name=excluded.display_name,
+                application_key=excluded.application_key,
+                is_primary=excluded.is_primary,
+                training_readiness_capable=excluded.training_readiness_capable,
+                training_status_capable=excluded.training_status_capable,
+                acute_load_capable=excluded.acute_load_capable,
+                hrv_status_capable=excluded.hrv_status_capable,
+                sleep_score_capable=excluded.sleep_score_capable,
+                body_battery_capable=excluded.body_battery_capable,
+                stress_capable=excluded.stress_capable,
+                vo2max_run_capable=excluded.vo2max_run_capable,
+                vo2max_bike_capable=excluded.vo2max_bike_capable,
+                race_predictions_capable=excluded.race_predictions_capable,
+                respiration_capable=excluded.respiration_capable,
+                pulse_ox_capable=excluded.pulse_ox_capable,
+                updated_at=excluded.updated_at
+            """,
+            profile,
+        )
+
+    logger.info(
+        "Device profile synced: %s (readiness=%s, acute_load=%s, hrv=%s, vo2max_run=%s)",
+        profile["display_name"],
+        bool(profile["training_readiness_capable"]),
+        bool(profile["acute_load_capable"]),
+        bool(profile["hrv_status_capable"]),
+        bool(profile["vo2max_run_capable"]),
+    )
+    return profile
+
+
 # --------------------------------------------------------------------------
 # Activities
 # --------------------------------------------------------------------------
 
 
-def _get_last_known_activity_id(db_path: str):
+def _get_known_activity_ids(db_path: str) -> tuple[set[int], bool]:
+    """Return (set of known activity_ids, whether any existing rows lack enrichment)."""
     with get_connection(db_path) as conn:
-        row = conn.execute("SELECT MAX(activity_id) AS max_id FROM activities").fetchone()
-    return row["max_id"] if row else None
+        rows = conn.execute("SELECT activity_id, name FROM activities").fetchall()
+    known = {row["activity_id"] for row in rows}
+    needs_enrichment = any(row["name"] is None for row in rows)
+    return known, needs_enrichment
 
 
-def _extract_activity_row(activity: dict):
+def _round_int(val) -> int | None:
+    return int(round(val)) if val is not None else None
+
+
+def _extract_activity_row(activity: dict) -> tuple:
     activity_id = activity.get("activityId")
-    start_time = activity.get("startTimeLocal") or ""
-    date = start_time.split(" ")[0] if start_time else None
+    start_time_local = activity.get("startTimeLocal") or ""
+    parts = start_time_local.split(" ")
+    date = parts[0] if parts and parts[0] else None
+    start_hhmm = parts[1][:5] if len(parts) > 1 and len(parts[1]) >= 5 else None
+
     activity_type = (activity.get("activityType") or {}).get("typeKey")
     duration_seconds = activity.get("duration")
     duration_mins = round(duration_seconds / 60.0, 2) if duration_seconds is not None else None
     aerobic_te = activity.get("aerobicTrainingEffect")
     anaerobic_te = activity.get("anaerobicTrainingEffect")
-    return (activity_id, date, activity_type, duration_mins, aerobic_te, anaerobic_te)
+
+    name = activity.get("activityName")
+    distance_m = activity.get("distance")
+    distance_km = round(distance_m / 1000.0, 2) if distance_m is not None else None
+    avg_hr = _round_int(activity.get("averageHR"))
+    max_hr = _round_int(activity.get("maxHR"))
+    calories = _round_int(activity.get("calories"))
+    elevation_raw = activity.get("elevationGain")
+    elevation_gain_m = round(elevation_raw, 1) if elevation_raw is not None else None
+    load_raw = activity.get("activityTrainingLoad")
+    training_load = round(load_raw, 1) if load_raw is not None else None
+
+    return (
+        activity_id,
+        date,
+        activity_type,
+        duration_mins,
+        aerobic_te,
+        anaerobic_te,
+        name,
+        start_hhmm,
+        distance_km,
+        avg_hr,
+        max_hr,
+        calories,
+        elevation_gain_m,
+        training_load,
+    )
 
 
 def sync_activities(client: Garmin, db_path: str = DB_PATH) -> int:
     """
-    Pull new activities newest-first, stopping at the most recent
-    activity_id already stored. Returns the number of new rows inserted.
+    Pull new activities newest-first, stopping at the first already-known
+    activity (unless older rows need one-time enrichment for newly added
+    columns). Returns the count of genuinely new rows inserted.
     """
-    last_id = _get_last_known_activity_id(db_path)
-    logger.info("Activity delta sync starting. Last known activity_id=%s", last_id)
+    known_ids, needs_enrichment = _get_known_activity_ids(db_path)
+    logger.info(
+        "Activity delta sync starting. Known=%d, needs_enrichment=%s",
+        len(known_ids),
+        needs_enrichment,
+    )
 
-    new_rows = []
+    upsert_rows = []
+    new_count = 0
     start = 0
     found_existing = False
 
@@ -162,68 +361,57 @@ def sync_activities(client: Garmin, db_path: str = DB_PATH) -> int:
             activity_id = activity.get("activityId")
             if activity_id is None:
                 continue
-            if last_id is not None and activity_id == last_id:
+            is_known = activity_id in known_ids
+            if is_known and not needs_enrichment:
                 found_existing = True
                 break
-            new_rows.append(_extract_activity_row(activity))
+            upsert_rows.append(_extract_activity_row(activity))
+            if not is_known:
+                new_count += 1
 
+        if needs_enrichment and len(batch) < BATCH_SIZE:
+            break
         start += BATCH_SIZE
 
-    if not found_existing and last_id is not None:
-        logger.warning(
-            "Hit the %d-activity safety cap without finding activity_id %s; "
-            "some older history may still be missing.",
-            MAX_ACTIVITIES_PER_SYNC,
-            last_id,
-        )
-
-    if new_rows:
+    if upsert_rows:
         with get_connection(db_path) as conn:
             conn.executemany(
                 """
-                INSERT OR IGNORE INTO activities
-                    (activity_id, date, type, duration_mins, aerobic_te, anaerobic_te)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO activities (
+                    activity_id, date, type, duration_mins, aerobic_te, anaerobic_te,
+                    name, start_time, distance_km, avg_hr, max_hr, calories,
+                    elevation_gain_m, training_load
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(activity_id) DO UPDATE SET
+                    date=excluded.date,
+                    type=excluded.type,
+                    duration_mins=excluded.duration_mins,
+                    aerobic_te=excluded.aerobic_te,
+                    anaerobic_te=excluded.anaerobic_te,
+                    name=excluded.name,
+                    start_time=excluded.start_time,
+                    distance_km=excluded.distance_km,
+                    avg_hr=excluded.avg_hr,
+                    max_hr=excluded.max_hr,
+                    calories=excluded.calories,
+                    elevation_gain_m=excluded.elevation_gain_m,
+                    training_load=excluded.training_load
                 """,
-                new_rows,
+                upsert_rows,
             )
 
-    logger.info("Activity delta sync complete: %d new activities stored.", len(new_rows))
-    return len(new_rows)
+    logger.info(
+        "Activity delta sync complete: %d new activities stored (%d total upserted).",
+        new_count,
+        len(upsert_rows),
+    )
+    return new_count
 
 
 # --------------------------------------------------------------------------
-# Daily wellness metrics
+# Daily wellness metrics & intraday peak helpers
 # --------------------------------------------------------------------------
-
-
-def _safe_fetch(fn, *args, label: str):
-    try:
-        return fn(*args)
-    except Exception:
-        logger.exception("Failed to fetch %s from Garmin Connect", label)
-        return None
-
-
-def _extract_rhr(client, date_str):
-    data = _safe_fetch(client.get_heart_rates, date_str, label="resting heart rate")
-    return data.get("restingHeartRate") if data else None
-
-
-def _extract_hrv_status(client, date_str):
-    data = _safe_fetch(client.get_hrv_data, date_str, label="HRV")
-    if not data:
-        return None
-    return (data.get("hrvSummary") or {}).get("status")
-
-
-def _extract_sleep_score(client, date_str):
-    data = _safe_fetch(client.get_sleep_data, date_str, label="sleep")
-    if not data:
-        return None
-    daily = data.get("dailySleepDTO") or {}
-    overall = (daily.get("sleepScores") or {}).get("overall") or {}
-    return overall.get("value")
 
 
 def _none_if_negative(value):
@@ -235,22 +423,180 @@ def _none_if_negative(value):
     return value if (value is None or value >= 0) else None
 
 
+def _seconds_to_mins(seconds) -> int | None:
+    if seconds is None or seconds < 0:
+        return None
+    return int(round(seconds / 60.0))
+
+
+def _tz_offset_from_payload(data: dict) -> dt.timedelta:
+    """
+    Compute the exact GMT -> local timedelta embedded in Garmin's intraday
+    payloads (`startTimestampLocal` - `startTimestampGMT`), avoiding reliance
+    on the host machine's timezone.
+    """
+    gmt_str = data.get("startTimestampGMT")
+    local_str = data.get("startTimestampLocal")
+    if isinstance(gmt_str, str) and isinstance(local_str, str):
+        try:
+            t_gmt = dt.datetime.fromisoformat(gmt_str.replace("Z", ""))
+            t_local = dt.datetime.fromisoformat(local_str.replace("Z", ""))
+            return t_local - t_gmt
+        except ValueError:
+            pass
+    return dt.timedelta(0)
+
+
+def _epoch_ms_to_hhmm(ts_ms, offset: dt.timedelta = dt.timedelta(0)) -> str | None:
+    if ts_ms is None:
+        return None
+    try:
+        local_dt = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.UTC) + offset
+        return local_dt.strftime("%H:%M")
+    except (OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def _extract_peak_from_series(series, offset: dt.timedelta) -> tuple[int | None, str | None]:
+    """
+    Given a Garmin intraday array of `[epoch_ms_utc, value]` pairs, return
+    `(max_value, local_HH_MM)` ignoring None and negative sentinel values.
+    """
+    if not isinstance(series, list):
+        return None, None
+    best_val = None
+    best_ts = None
+    for item in series:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        ts_ms, val = item[0], item[1]
+        if val is None or val < 0:
+            continue
+        if best_val is None or val > best_val:
+            best_val = int(round(val))
+            best_ts = ts_ms
+    if best_val is None:
+        return None, None
+    return best_val, _epoch_ms_to_hhmm(best_ts, offset)
+
+
+def _extract_heart_rate_fields(data: dict | None) -> dict:
+    if not isinstance(data, dict):
+        return {"rhr": None, "hr_min": None, "hr_max": None, "hr_max_time": None}
+    offset = _tz_offset_from_payload(data)
+    series_max, series_max_time = _extract_peak_from_series(data.get("heartRateValues"), offset)
+    return {
+        "rhr": _none_if_negative(data.get("restingHeartRate")),
+        "hr_min": _none_if_negative(data.get("minHeartRate")),
+        "hr_max": _none_if_negative(data.get("maxHeartRate")) or series_max,
+        "hr_max_time": series_max_time,
+    }
+
+
+def _extract_hrv_fields(data: dict | None) -> dict:
+    if not isinstance(data, dict):
+        return {
+            "hrv_status": None,
+            "hrv_last_night_avg": None,
+            "hrv_weekly_avg": None,
+            "hrv_feedback": None,
+        }
+    summary = data.get("hrvSummary") or {}
+    return {
+        "hrv_status": summary.get("status"),
+        "hrv_last_night_avg": _round_int(summary.get("lastNightAvg")),
+        "hrv_weekly_avg": _round_int(summary.get("weeklyAvg")),
+        "hrv_feedback": summary.get("feedbackPhrase"),
+    }
+
+
+def _extract_sleep_fields(data: dict | None) -> dict:
+    if not isinstance(data, dict):
+        return {
+            "sleep_score": None,
+            "sleep_duration_mins": None,
+            "sleep_deep_mins": None,
+            "sleep_light_mins": None,
+            "sleep_rem_mins": None,
+            "sleep_awake_mins": None,
+            "sleep_start_local": None,
+            "sleep_end_local": None,
+            "sleep_overnight_hrv": None,
+            "sleep_respiration": None,
+            "sleep_spo2": None,
+        }
+    daily = data.get("dailySleepDTO") or {}
+    overall = (daily.get("sleepScores") or {}).get("overall") or {}
+    # sleepStartTimestampLocal / sleepEndTimestampLocal are already shifted to
+    # local wall-clock epoch ms by Garmin, so render them with zero extra offset.
+    return {
+        "sleep_score": overall.get("value"),
+        "sleep_duration_mins": _seconds_to_mins(daily.get("sleepTimeSeconds")),
+        "sleep_deep_mins": _seconds_to_mins(daily.get("deepSleepSeconds")),
+        "sleep_light_mins": _seconds_to_mins(daily.get("lightSleepSeconds")),
+        "sleep_rem_mins": _seconds_to_mins(daily.get("remSleepSeconds")),
+        "sleep_awake_mins": _seconds_to_mins(daily.get("awakeSleepSeconds")),
+        "sleep_start_local": _epoch_ms_to_hhmm(daily.get("sleepStartTimestampLocal")),
+        "sleep_end_local": _epoch_ms_to_hhmm(daily.get("sleepEndTimestampLocal")),
+        "sleep_overnight_hrv": _round_int(data.get("avgOvernightHrv")),
+        "sleep_respiration": daily.get("averageRespirationValue"),
+        "sleep_spo2": daily.get("averageSpO2Value"),
+    }
+
+
+def _extract_stress_fields(data: dict | None) -> dict:
+    if not isinstance(data, dict):
+        return {"stress_avg": None, "stress_max": None, "stress_max_time": None}
+    offset = _tz_offset_from_payload(data)
+    series_max, series_max_time = _extract_peak_from_series(data.get("stressValuesArray"), offset)
+    return {
+        "stress_avg": _none_if_negative(data.get("avgStressLevel")),
+        "stress_max": _none_if_negative(data.get("maxStressLevel")) or series_max,
+        "stress_max_time": series_max_time,
+    }
+
+
+def _extract_stats_fields(data: dict | None) -> dict:
+    if not isinstance(data, dict):
+        return {
+            "body_battery_highest": None,
+            "body_battery_lowest": None,
+            "calories_total": None,
+            "calories_active": None,
+            "floors_ascended": None,
+            "respiration_avg": None,
+            "spo2_avg": None,
+            "stress_rest_mins": None,
+            "stress_low_mins": None,
+            "stress_medium_mins": None,
+            "stress_high_mins": None,
+            "hr_min": None,
+            "hr_max": None,
+        }
+    floors_raw = data.get("floorsAscended")
+    return {
+        "body_battery_highest": _none_if_negative(data.get("bodyBatteryHighestValue")),
+        "body_battery_lowest": _none_if_negative(data.get("bodyBatteryLowestValue")),
+        "calories_total": _round_int(data.get("totalKilocalories")),
+        "calories_active": _round_int(data.get("activeKilocalories")),
+        "floors_ascended": round(floors_raw, 1) if floors_raw is not None else None,
+        "respiration_avg": data.get("avgWakingRespirationValue"),
+        "spo2_avg": data.get("averageSpo2"),
+        "stress_rest_mins": _seconds_to_mins(data.get("restStressDuration")),
+        "stress_low_mins": _seconds_to_mins(data.get("lowStressDuration")),
+        "stress_medium_mins": _seconds_to_mins(data.get("mediumStressDuration")),
+        "stress_high_mins": _seconds_to_mins(data.get("highStressDuration")),
+        "hr_min": _none_if_negative(data.get("minHeartRate")),
+        "hr_max": _none_if_negative(data.get("maxHeartRate")),
+    }
+
+
 def _extract_body_battery(client, date_str):
     data = _safe_fetch(client.get_body_battery, date_str, date_str, label="body battery")
     if not data or not isinstance(data, list):
         return None, None
     entry = data[0]
     return entry.get("charged"), entry.get("drained")
-
-
-def _extract_stress(client, date_str):
-    data = _safe_fetch(client.get_stress_data, date_str, label="stress")
-    if not data:
-        return None, None
-    return (
-        _none_if_negative(data.get("avgStressLevel")),
-        _none_if_negative(data.get("maxStressLevel")),
-    )
 
 
 def _extract_steps(client, date_str):
@@ -268,24 +614,25 @@ def _extract_intensity_minutes(client, date_str):
     return data.get("weeklyTotal"), data.get("weekGoal")
 
 
+def _extract_vo2max_latest(client) -> tuple[str | None, float | None]:
+    """Fetch Garmin's latest running VO2 Max value and the calendarDate it was computed on."""
+    data = _safe_fetch(client.get_max_metrics_latest, label="latest VO2 Max")
+    if not isinstance(data, dict):
+        return None, None
+    generic = data.get("generic") or {}
+    val = generic.get("vo2MaxPreciseValue") or generic.get("vo2MaxValue")
+    if val is None:
+        return None, None
+    return generic.get("calendarDate"), round(float(val), 1)
+
+
 def _extract_readiness_fields(readiness_data):
     """
     Pull training readiness score, acute training load, AND a readiness
     "why" summary out of a single get_training_readiness() call.
 
-    Confirmed against real payloads: Garmin returns a *list* of same-day
-    readings (recalculated on wake-up, after exercise, and periodically in
-    real time) -- index 0 is the most recent. Both `score` and `acuteLoad`
-    live on that same object; there is no separate acute-load endpoint.
-
-    Garmin's actual "Daily Suggested Workout" text has no stable,
-    documented endpoint in python-garminconnect (confirmed: every guessed
-    path 404s), so rather than keep probing private URLs, we reconstruct
-    the closest available proxy from Garmin's own readiness feedback codes
-    -- this is literally the signal DSW is generated from.
-
     Returns (score, acute_load, readiness_summary), each None if the day
-    has no reading yet (e.g. queried before the watch has synced).
+    has no reading yet or the watch does not support Training Readiness.
     """
     if not isinstance(readiness_data, list) or not readiness_data:
         return None, None, None
@@ -310,50 +657,137 @@ def _extract_readiness_fields(readiness_data):
     return score, acute_load, readiness_summary
 
 
-def sync_daily_metrics(client: Garmin, db_path: str = DB_PATH, date_str: str = None) -> tuple:
-    """Fetch and upsert today's (or a given date's) wellness metrics."""
+def sync_daily_metrics(
+    client: Garmin,
+    db_path: str = DB_PATH,
+    date_str: str = None,
+    device: dict | None = None,
+    vo2max_running: float | None = None,
+) -> tuple:
+    """Fetch and upsert today's (or a given date's) capability-aware wellness metrics."""
     date_str = date_str or dt.date.today().isoformat()
 
-    readiness_data = _safe_fetch(
-        client.get_training_readiness, date_str, label="training readiness"
-    )
-    training_readiness, acute_load, readiness_summary = _extract_readiness_fields(
-        readiness_data
-    )
-    if training_readiness is None:
-        logger.info("No training readiness reading available yet for %s", date_str)
+    if _supports(device, "training_readiness_capable") or _supports(device, "acute_load_capable"):
+        readiness_data = _safe_fetch(
+            client.get_training_readiness, date_str, label="training readiness"
+        )
+        training_readiness, acute_load, readiness_summary = _extract_readiness_fields(
+            readiness_data
+        )
+        if training_readiness is None:
+            logger.info("No training readiness reading available yet for %s", date_str)
+    else:
+        training_readiness = acute_load = readiness_summary = None
 
-    body_battery_charged, body_battery_drained = _extract_body_battery(client, date_str)
-    stress_avg, stress_max = _extract_stress(client, date_str)
+    hr_raw = _safe_fetch(client.get_heart_rates, date_str, label="heart rates")
+    hr = _extract_heart_rate_fields(hr_raw)
+
+    hrv_raw = (
+        _safe_fetch(client.get_hrv_data, date_str, label="HRV")
+        if _supports(device, "hrv_status_capable")
+        else None
+    )
+    hrv = _extract_hrv_fields(hrv_raw)
+
+    sleep_raw = (
+        _safe_fetch(client.get_sleep_data, date_str, label="sleep")
+        if _supports(device, "sleep_score_capable")
+        else None
+    )
+    sleep = _extract_sleep_fields(sleep_raw)
+
+    stress_raw = (
+        _safe_fetch(client.get_stress_data, date_str, label="stress")
+        if _supports(device, "stress_capable")
+        else None
+    )
+    stress = _extract_stress_fields(stress_raw)
+
+    stats_raw = _safe_fetch(client.get_stats, date_str, label="daily stats")
+    stats = _extract_stats_fields(stats_raw)
+
+    if _supports(device, "body_battery_capable"):
+        body_battery_charged, body_battery_drained = _extract_body_battery(client, date_str)
+    else:
+        body_battery_charged = body_battery_drained = None
+
     steps, steps_goal = _extract_steps(client, date_str)
     im_weekly, im_weekly_goal = _extract_intensity_minutes(client, date_str)
 
+    # Prefer HRV summary avg, falling back to sleep's avgOvernightHrv if needed.
+    hrv_last_night = hrv["hrv_last_night_avg"] or sleep["sleep_overnight_hrv"]
+    hr_min = hr["hr_min"] if hr["hr_min"] is not None else stats["hr_min"]
+    hr_max = hr["hr_max"] if hr["hr_max"] is not None else stats["hr_max"]
+    respiration_avg = (
+        stats["respiration_avg"] if stats["respiration_avg"] is not None else sleep["sleep_respiration"]
+    )
+    spo2_avg = stats["spo2_avg"] if stats["spo2_avg"] is not None else sleep["sleep_spo2"]
+
     row = (
         date_str,
-        _extract_rhr(client, date_str),
-        _extract_hrv_status(client, date_str),
-        _extract_sleep_score(client, date_str),
+        hr["rhr"],
+        hrv["hrv_status"],
+        sleep["sleep_score"],
         training_readiness,
         acute_load,
         readiness_summary,
         body_battery_charged,
         body_battery_drained,
-        stress_avg,
-        stress_max,
+        stress["stress_avg"],
+        stress["stress_max"],
         steps,
         steps_goal,
         im_weekly,
         im_weekly_goal,
+        hr_min,
+        hr_max,
+        hr["hr_max_time"],
+        stress["stress_max_time"],
+        stats["stress_rest_mins"],
+        stats["stress_low_mins"],
+        stats["stress_medium_mins"],
+        stats["stress_high_mins"],
+        sleep["sleep_duration_mins"],
+        sleep["sleep_deep_mins"],
+        sleep["sleep_light_mins"],
+        sleep["sleep_rem_mins"],
+        sleep["sleep_awake_mins"],
+        sleep["sleep_start_local"],
+        sleep["sleep_end_local"],
+        hrv_last_night,
+        hrv["hrv_weekly_avg"],
+        hrv["hrv_feedback"],
+        stats["body_battery_highest"],
+        stats["body_battery_lowest"],
+        stats["calories_total"],
+        stats["calories_active"],
+        stats["floors_ascended"],
+        respiration_avg,
+        spo2_avg,
+        vo2max_running,
     )
 
     with get_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO daily_metrics
-                (date, rhr, hrv_status, sleep_score, training_readiness, acute_load, dsw_prompt,
-                 body_battery_charged, body_battery_drained, stress_avg, stress_max,
-                 steps, steps_goal, intensity_minutes_weekly, intensity_minutes_weekly_goal)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO daily_metrics (
+                date, rhr, hrv_status, sleep_score, training_readiness, acute_load, dsw_prompt,
+                body_battery_charged, body_battery_drained, stress_avg, stress_max,
+                steps, steps_goal, intensity_minutes_weekly, intensity_minutes_weekly_goal,
+                hr_min, hr_max, hr_max_time, stress_max_time,
+                stress_rest_mins, stress_low_mins, stress_medium_mins, stress_high_mins,
+                sleep_duration_mins, sleep_deep_mins, sleep_light_mins, sleep_rem_mins,
+                sleep_awake_mins, sleep_start_local, sleep_end_local,
+                hrv_last_night_avg, hrv_weekly_avg, hrv_feedback,
+                body_battery_highest, body_battery_lowest,
+                calories_total, calories_active, floors_ascended,
+                respiration_avg, spo2_avg, vo2max_running
+            )
+            VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            )
             ON CONFLICT(date) DO UPDATE SET
                 rhr=excluded.rhr,
                 hrv_status=excluded.hrv_status,
@@ -368,7 +802,33 @@ def sync_daily_metrics(client: Garmin, db_path: str = DB_PATH, date_str: str = N
                 steps=excluded.steps,
                 steps_goal=excluded.steps_goal,
                 intensity_minutes_weekly=excluded.intensity_minutes_weekly,
-                intensity_minutes_weekly_goal=excluded.intensity_minutes_weekly_goal
+                intensity_minutes_weekly_goal=excluded.intensity_minutes_weekly_goal,
+                hr_min=excluded.hr_min,
+                hr_max=excluded.hr_max,
+                hr_max_time=excluded.hr_max_time,
+                stress_max_time=excluded.stress_max_time,
+                stress_rest_mins=excluded.stress_rest_mins,
+                stress_low_mins=excluded.stress_low_mins,
+                stress_medium_mins=excluded.stress_medium_mins,
+                stress_high_mins=excluded.stress_high_mins,
+                sleep_duration_mins=excluded.sleep_duration_mins,
+                sleep_deep_mins=excluded.sleep_deep_mins,
+                sleep_light_mins=excluded.sleep_light_mins,
+                sleep_rem_mins=excluded.sleep_rem_mins,
+                sleep_awake_mins=excluded.sleep_awake_mins,
+                sleep_start_local=excluded.sleep_start_local,
+                sleep_end_local=excluded.sleep_end_local,
+                hrv_last_night_avg=excluded.hrv_last_night_avg,
+                hrv_weekly_avg=excluded.hrv_weekly_avg,
+                hrv_feedback=excluded.hrv_feedback,
+                body_battery_highest=excluded.body_battery_highest,
+                body_battery_lowest=excluded.body_battery_lowest,
+                calories_total=excluded.calories_total,
+                calories_active=excluded.calories_active,
+                floors_ascended=excluded.floors_ascended,
+                respiration_avg=excluded.respiration_avg,
+                spo2_avg=excluded.spo2_avg,
+                vo2max_running=COALESCE(excluded.vo2max_running, daily_metrics.vo2max_running)
             """,
             row,
         )
@@ -385,8 +845,7 @@ def sync_daily_metrics(client: Garmin, db_path: str = DB_PATH, date_str: str = N
 def sync_race_predictions(client: Garmin, db_path: str = DB_PATH):
     """
     Upsert Garmin's current rolling race-time predictions (5K/10K/half/
-    full marathon, in seconds), keyed by the date Garmin computed them on
-    -- these refresh periodically, not necessarily daily.
+    full marathon, in seconds), keyed by the date Garmin computed them on.
     """
     data = _safe_fetch(client.get_race_predictions, label="race predictions")
     if not data:
@@ -418,11 +877,6 @@ def sync_race_predictions(client: Garmin, db_path: str = DB_PATH):
     return row
 
 
-# Garmin's PR type_id is an internal, undocumented category code -- these
-# are the ones confirmed against this project's own account data (running
-# activities whose `value` is a plausible time-in-seconds for the
-# distance). Every other type_id is stored with its raw code rather than
-# a guessed label, so nothing here claims more certainty than it has.
 PR_TYPE_LABELS = {
     1: "Fastest 1km",
     2: "Fastest 1 mile",
@@ -482,13 +936,7 @@ def sync_personal_records(client: Garmin, db_path: str = DB_PATH) -> int:
 # Calendar events (races)
 # --------------------------------------------------------------------------
 
-# How many months ahead to scan the scheduled-workouts calendar for events.
-# Small and bounded -- a race scheduled further out just gets picked up as
-# this rolling window reaches it on a later sync.
 EVENTS_MONTHS_AHEAD = 6
-
-# meter/mile/yard -> kilometer. Anything else is left unconverted (None)
-# rather than guessed, since a wrong distance is worse than a missing one.
 _DISTANCE_TO_KM = {"kilometer": 1.0, "meter": 0.001, "mile": 1.609344, "yard": 0.0009144}
 
 
@@ -503,12 +951,6 @@ def _distance_km(completion_target: dict):
 
 
 def _fetch_activity_type_labels(client: Garmin) -> dict:
-    """
-    Garmin's own canonical activity-type reference list (id -> typeKey,
-    e.g. 6 -> 'trail_running'). Safe to trust as a label source, unlike
-    personal_records.type_id -- this is Garmin's own documented mapping,
-    not something we're guessing at.
-    """
     types = _safe_fetch(client.get_activity_types, label="activity types")
     if not types:
         return {}
@@ -517,11 +959,8 @@ def _fetch_activity_type_labels(client: Garmin) -> dict:
 
 def sync_events(client: Garmin, db_path: str = DB_PATH, months_ahead: int = EVENTS_MONTHS_AHEAD) -> int:
     """
-    Sync calendar events (races) from Garmin's scheduled-workouts
-    calendar, scanning the current month plus `months_ahead` months
-    forward. Only itemType == "event" entries are kept -- itemType ==
-    "workout" entries are individual training-plan workouts, not
-    competitions.
+    Sync calendar events (races) from Garmin's scheduled-workouts calendar,
+    scanning the current month plus `months_ahead` months forward.
     """
     type_labels = _fetch_activity_type_labels(client)
 
@@ -585,25 +1024,39 @@ def sync_events(client: Garmin, db_path: str = DB_PATH, months_ahead: int = EVEN
 
 
 def _has_real_metrics(db_path: str, date_str: str) -> bool:
-    """True if date_str already has at least one non-NULL metric stored."""
+    """
+    True if date_str already has enriched daily metrics stored.
+    Returns False if the row is missing, all-NULL, or predates the enriched
+    schema (has RHR/sleep_score but lacks hr_max and sleep_duration_mins) so
+    existing recent days get backfilled automatically once.
+    """
     with get_connection(db_path) as conn:
         row = conn.execute(
             "SELECT * FROM daily_metrics WHERE date = ?", (date_str,)
         ).fetchone()
-    return row is not None and any(row[col] is not None for col in _METRIC_COLUMNS)
+    if row is None:
+        return False
+    has_any = any(row[col] is not None for col in _METRIC_COLUMNS)
+    if not has_any:
+        return False
+    # Trigger one-time enrichment for pre-migration rows that lack newer columns.
+    if (
+        (row["rhr"] is not None or row["sleep_score"] is not None)
+        and row["hr_max"] is None
+        and row["sleep_duration_mins"] is None
+        and row["calories_total"] is None
+    ):
+        return False
+    return True
 
 
 def run_full_sync(db_path: str = DB_PATH, progress_callback=None) -> dict:
     """
-    Log in once, sync new activities, refresh today's daily metrics, then
-    backfill any of the last BACKFILL_DAYS that are still missing real
-    data (see BACKFILL_DAYS above for why).
-
-    progress_callback, if given, is called with a short human-readable
-    status string at each major step (always logged too) -- lets a caller
-    like the Telegram bot surface live progress instead of going silent
-    for the whole sync.
+    Log in once, detect watch capabilities, sync new activities, refresh
+    today's daily metrics, backfill any missing recent days, and update
+    race predictions, PRs, and calendar events.
     """
+    init_db(db_path)
 
     def notify(message: str) -> None:
         logger.info(message)
@@ -616,12 +1069,28 @@ def run_full_sync(db_path: str = DB_PATH, progress_callback=None) -> dict:
     notify("Logging into Garmin Connect...")
     client = get_client()
 
+    notify("Detecting Garmin device capabilities...")
+    device = sync_device_profile(client, db_path)
+
     notify("Checking for new activities...")
     new_activities = sync_activities(client, db_path)
     notify(f"{new_activities} new activit{'y' if new_activities == 1 else 'ies'} found.")
 
-    notify("Fetching today's wellness metrics (RHR, HRV, sleep, readiness)...")
-    daily_row = sync_daily_metrics(client, db_path)
+    vo2_date, vo2_val = (
+        _extract_vo2max_latest(client)
+        if _supports(device, "vo2max_run_capable")
+        else (None, None)
+    )
+
+    today_str = dt.date.today().isoformat()
+    notify("Fetching today's wellness metrics...")
+    daily_row = sync_daily_metrics(
+        client,
+        db_path,
+        date_str=today_str,
+        device=device,
+        vo2max_running=vo2_val,
+    )
 
     backfilled_days = []
     for offset in range(1, BACKFILL_DAYS + 1):
@@ -629,17 +1098,25 @@ def run_full_sync(db_path: str = DB_PATH, progress_callback=None) -> dict:
         if _has_real_metrics(db_path, date_str):
             continue
         notify(f"Backfilling metrics for {date_str}...")
-        sync_daily_metrics(client, db_path, date_str)
+        sync_daily_metrics(
+            client,
+            db_path,
+            date_str=date_str,
+            device=device,
+            vo2max_running=vo2_val if date_str == vo2_date else None,
+        )
         backfilled_days.append(date_str)
 
     notify("Fetching race predictions and personal records...")
-    sync_race_predictions(client, db_path)
+    if _supports(device, "race_predictions_capable"):
+        sync_race_predictions(client, db_path)
     num_records = sync_personal_records(client, db_path)
 
     notify("Checking calendar for upcoming events...")
     num_events = sync_events(client, db_path)
 
     return {
+        "device": device["display_name"] if device else None,
         "new_activities": new_activities,
         "daily_metrics": daily_row,
         "backfilled_days": backfilled_days,

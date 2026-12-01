@@ -1,7 +1,7 @@
 (() => {
   const state = {
     data: null,
-    chartMode: "readiness_sleep",
+    chartMode: null,
     contextMode: "full",
   };
 
@@ -29,11 +29,11 @@
   // ---------- Toast ----------
   let toastTimer = null;
   function showToast(message, type = "ok") {
-    const el = $("status-banner");
-    el.textContent = message;
-    el.className = `toast ${type}`;
+    const elNode = $("status-banner");
+    elNode.textContent = message;
+    elNode.className = `toast ${type}`;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 5500);
+    toastTimer = setTimeout(() => elNode.classList.add("hidden"), 5500);
   }
 
   // ---------- Helpers ----------
@@ -55,7 +55,27 @@
     const total = Math.round(mins);
     const h = Math.floor(total / 60);
     const m = total % 60;
-    return h > 0 ? `${h}h ${m}m` : `${m} min`;
+    return h > 0 ? `${h}h ${String(m).padStart(2, "0")}m` : `${m} min`;
+  }
+
+  function deviceSupports(data, capability) {
+    const dev = data?.device;
+    if (!dev || dev[capability] === null || dev[capability] === undefined) return true;
+    return Boolean(dev[capability]);
+  }
+
+  function hasReadinessSupport(data) {
+    return (
+      deviceSupports(data, "training_readiness_capable") ||
+      (data?.daily_metrics || []).some((m) => m.training_readiness != null)
+    );
+  }
+
+  function hasAcuteLoadSupport(data) {
+    return (
+      deviceSupports(data, "acute_load_capable") ||
+      (data?.daily_metrics || []).some((m) => m.acute_load != null)
+    );
   }
 
   function hrvPillClass(status) {
@@ -67,7 +87,7 @@
     return "pill pill-accent";
   }
 
-  function readinessColor(score) {
+  function scoreColor(score) {
     if (score === null || score === undefined) return "var(--text-faint)";
     if (score >= 75) return "var(--green)";
     if (score >= 50) return "var(--accent)";
@@ -98,7 +118,7 @@
     return node;
   }
 
-  // ---------- Safe Markdown renderer (no raw innerHTML injection) ----------
+  // ---------- Safe Markdown renderer ----------
   function appendInlineMarkdown(parent, text) {
     const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g;
     let last = 0;
@@ -161,15 +181,19 @@
     flushList();
   }
 
-  // ---------- Render Hero ----------
+  // ---------- Render Hero (adapts generically to watch capabilities) ----------
   function renderHero(data) {
     const m = data.latest_metrics;
     const eff = data.effective_date;
     const today = data.today;
+    const deviceName = data.device?.display_name || "Garmin Watch";
+
+    $("hero-device-pill").textContent = deviceName;
 
     if (!eff || !m) {
-      $("date-subtitle").textContent = "No metrics synced yet — click Sync Garmin";
+      $("date-subtitle").textContent = `${deviceName} · No metrics synced yet — click Sync Garmin`;
       $("hero-readiness").textContent = "—";
+      $("hero-ring-label").textContent = "Recovery";
       $("hero-date-pill").textContent = "No data";
       $("hero-hrv-pill").textContent = "HRV: —";
       $("hero-feedback").textContent = "Run Sync Garmin to populate your dashboard";
@@ -179,26 +203,57 @@
 
     const isFallback = eff !== today;
     $("date-subtitle").textContent = isFallback
-      ? `Showing latest synced day (${eff} — ${today} not synced yet)`
-      : `Metrics for today (${eff})`;
+      ? `${deviceName} · Latest synced day (${eff} — ${today} not synced yet)`
+      : `${deviceName} · Metrics for today (${eff})`;
 
     $("hero-date-pill").textContent = isFallback ? `${eff} (latest)` : `${eff} (today)`;
     $("hero-hrv-pill").className = hrvPillClass(m.hrv_status);
-    $("hero-hrv-pill").textContent = `HRV: ${m.hrv_status || "N/A"}`;
+    if (m.hrv_last_night_avg != null) {
+      const statusSuffix = m.hrv_status && m.hrv_status !== "NONE" ? ` (${m.hrv_status})` : "";
+      $("hero-hrv-pill").textContent = `HRV: ${m.hrv_last_night_avg} ms${statusSuffix}`;
+    } else {
+      $("hero-hrv-pill").textContent = `HRV: ${m.hrv_status || "N/A"}`;
+    }
 
-    const score = m.training_readiness;
-    $("hero-readiness").textContent = score !== null && score !== undefined ? String(score) : "—";
+    const useReadiness = hasReadinessSupport(data) && m.training_readiness != null;
+    let gaugeScore = null;
+    let gaugeLabel = "Readiness";
+    let headline = m.dsw_prompt || "Daily recovery summary";
+
+    if (useReadiness) {
+      gaugeScore = m.training_readiness;
+      gaugeLabel = "Readiness";
+      headline = m.dsw_prompt || `Training Readiness ${m.training_readiness}/100`;
+    } else if (m.sleep_score != null) {
+      gaugeScore = m.sleep_score;
+      gaugeLabel = "Sleep";
+      const summaryParts = [];
+      if (m.sleep_duration_mins != null) summaryParts.push(`${fmtDuration(m.sleep_duration_mins)} sleep`);
+      if (m.hrv_last_night_avg != null) summaryParts.push(`HRV ${m.hrv_last_night_avg} ms`);
+      if (m.body_battery_lowest != null && m.body_battery_highest != null) {
+        summaryParts.push(`Body Battery ${m.body_battery_lowest}–${m.body_battery_highest}`);
+      }
+      if (m.vo2max_running != null) summaryParts.push(`VO2 Max ${m.vo2max_running}`);
+      headline = summaryParts.length ? summaryParts.join(" · ") : `Sleep Score ${m.sleep_score}/100`;
+    } else if (m.body_battery_highest != null) {
+      gaugeScore = m.body_battery_highest;
+      gaugeLabel = "Body Bat";
+      headline = `Peak Body Battery ${m.body_battery_highest}/100`;
+    }
+
+    $("hero-readiness").textContent = gaugeScore != null ? String(gaugeScore) : "—";
+    $("hero-ring-label").textContent = gaugeLabel;
     const circumference = 2 * Math.PI * 50;
-    const pct = score !== null && score !== undefined ? Math.max(0, Math.min(100, score)) / 100 : 0;
+    const pct = gaugeScore != null ? Math.max(0, Math.min(100, gaugeScore)) / 100 : 0;
     const arc = $("readiness-arc");
     arc.style.strokeDashoffset = String(circumference * (1 - pct));
-    arc.style.stroke = readinessColor(score);
+    arc.style.stroke = scoreColor(gaugeScore);
 
-    $("hero-feedback").textContent = m.dsw_prompt || "Readiness feedback not available for this day";
+    $("hero-feedback").textContent = headline;
     $("hero-meta").textContent = `${data.daily_metrics.length} days of metrics · ${data.activities.length} activities · updated ${data.generated_at}`;
   }
 
-  // ---------- Render KPI Cards ----------
+  // ---------- Render KPI Cards (capability-aware) ----------
   function renderKpis(data) {
     const grid = $("kpi-grid");
     grid.replaceChildren();
@@ -209,38 +264,73 @@
       ? Math.min(100, Math.round((m.intensity_minutes_weekly / m.intensity_minutes_weekly_goal) * 100))
       : null;
 
+    const sleepStages = [];
+    if (m.sleep_deep_mins != null) sleepStages.push(`Deep ${fmtDuration(m.sleep_deep_mins)}`);
+    if (m.sleep_rem_mins != null) sleepStages.push(`REM ${fmtDuration(m.sleep_rem_mins)}`);
+    const sleepWindow = m.sleep_start_local && m.sleep_end_local ? `${m.sleep_start_local}–${m.sleep_end_local}` : "";
+    const sleepSub = [sleepWindow, ...sleepStages].filter(Boolean).join(" · ") || "Not available";
+
+    const hrPeakSub = m.hr_max != null
+      ? `Range ${m.hr_min ?? "?"}–${m.hr_max} bpm${m.hr_max_time ? ` (peak ${m.hr_max_time})` : ""}`
+      : "Daily resting baseline";
+
+    const hrvSubParts = [];
+    if (m.hrv_weekly_avg != null) hrvSubParts.push(`7d avg ${m.hrv_weekly_avg} ms`);
+    if (m.hrv_status && m.hrv_status !== "NONE") hrvSubParts.push(m.hrv_status);
+    else if (m.hrv_feedback) hrvSubParts.push(m.hrv_feedback.replace(/_/g, " ").toLowerCase());
+
+    const bbVal = m.body_battery_lowest != null && m.body_battery_highest != null
+      ? `${m.body_battery_lowest}–${m.body_battery_highest}`
+      : m.body_battery_charged != null
+        ? `+${m.body_battery_charged}`
+        : "—";
+    const bbUnit = m.body_battery_lowest != null && m.body_battery_highest != null
+      ? ""
+      : m.body_battery_drained != null
+        ? `/ -${m.body_battery_drained}`
+        : "";
+    const bbSub = m.body_battery_charged != null || m.body_battery_drained != null
+      ? `+${m.body_battery_charged ?? "?"} charged / -${m.body_battery_drained ?? "?"} drained`
+      : "Daily energy range";
+
+    const stressSub = m.stress_max != null
+      ? `Peak ${m.stress_max}/100${m.stress_max_time ? ` at ${m.stress_max_time}` : ""}`
+      : "0–100 all-day scale";
+
     const cards = [
       {
-        label: "Sleep Score",
-        value: m.sleep_score ?? "—",
-        unit: m.sleep_score != null ? "/ 100" : "",
-        sub: m.sleep_score >= 80 ? "Strong recovery night" : m.sleep_score != null ? "Watch sleep consistency" : "Not available",
+        label: "Sleep",
+        value: m.sleep_duration_mins != null ? fmtDuration(m.sleep_duration_mins) : (m.sleep_score ?? "—"),
+        unit: m.sleep_duration_mins != null && m.sleep_score != null ? `(${m.sleep_score}/100)` : "",
+        sub: sleepSub,
         bar: m.sleep_score != null ? Math.min(100, m.sleep_score) : null,
         color: "var(--violet)",
       },
       {
-        label: "Resting Heart Rate",
+        label: "Heart Rate",
         value: m.rhr ?? "—",
-        unit: m.rhr != null ? "bpm" : "",
-        sub: "Daily resting baseline",
+        unit: m.rhr != null ? "bpm RHR" : "",
+        sub: hrPeakSub,
       },
       {
-        label: "Acute Training Load",
-        value: m.acute_load != null ? Math.round(m.acute_load) : "—",
-        unit: "",
-        sub: "7-day rolling exercise load",
+        label: "Overnight HRV",
+        value: m.hrv_last_night_avg ?? (m.hrv_status || "—"),
+        unit: m.hrv_last_night_avg != null ? "ms" : "",
+        sub: hrvSubParts.join(" · ") || "Autonomic recovery balance",
       },
       {
         label: "Body Battery",
-        value: m.body_battery_charged != null ? `+${m.body_battery_charged}` : "—",
-        unit: m.body_battery_drained != null ? `/ -${m.body_battery_drained}` : "",
-        sub: "Charged vs. drained today",
+        value: bbVal,
+        unit: bbUnit,
+        sub: bbSub,
+        bar: m.body_battery_highest != null ? Math.min(100, m.body_battery_highest) : null,
+        color: "var(--accent)",
       },
       {
         label: "Stress Level",
         value: m.stress_avg ?? "—",
         unit: m.stress_avg != null ? "avg" : "",
-        sub: m.stress_max != null ? `Peak max: ${m.stress_max} / 100` : "0–100 all-day scale",
+        sub: stressSub,
         bar: m.stress_avg != null ? Math.min(100, m.stress_avg) : null,
         color: m.stress_avg > 50 ? "var(--amber)" : "var(--green)",
       },
@@ -262,13 +352,29 @@
         bar: imPct,
         color: "var(--green)",
       },
-      {
-        label: "HRV Status",
-        value: m.hrv_status || "—",
-        unit: "",
-        sub: "Autonomic recovery balance",
-      },
     ];
+
+    if (hasAcuteLoadSupport(data)) {
+      cards.push({
+        label: "Acute Training Load",
+        value: m.acute_load != null ? Math.round(m.acute_load) : "—",
+        unit: "",
+        sub: m.vo2max_running != null ? `VO2 Max (Run): ${m.vo2max_running}` : "7-day rolling exercise load",
+      });
+    } else {
+      const latestVo2 = m.vo2max_running ??
+        [...(data.daily_metrics || [])].reverse().find((r) => r.vo2max_running != null)?.vo2max_running;
+      cards.push({
+        label: "Calories & Fitness",
+        value: m.calories_total != null ? m.calories_total.toLocaleString() : (latestVo2 ?? "—"),
+        unit: m.calories_total != null ? "kcal" : (latestVo2 != null ? "VO2 Max" : ""),
+        sub: [
+          m.calories_active != null ? `${m.calories_active.toLocaleString()} active kcal` : null,
+          latestVo2 != null ? `VO2 Max ${latestVo2}` : null,
+          m.floors_ascended != null ? `${m.floors_ascended} floors` : null,
+        ].filter(Boolean).join(" · ") || "Daily energy expenditure",
+      });
+    }
 
     for (const c of cards) {
       const valueEl = el("div", { class: "kpi-value" }, [
@@ -294,9 +400,10 @@
     }
   }
 
-  // ---------- Interactive SVG Chart ----------
-  const CHART_CONFIGS = {
+  // ---------- Interactive SVG Chart (capability-aware tabs) ----------
+  const ALL_CHART_CONFIGS = {
     readiness_sleep: {
+      tab: "Readiness & Sleep",
       subtitle: "Training Readiness & Sleep Score (0–100)",
       type: "line",
       fixedMax: 100,
@@ -305,33 +412,86 @@
         { key: "sleep_score", label: "Sleep Score", color: "#a78bfa" },
       ],
     },
-    rhr_stress: {
-      subtitle: "Resting Heart Rate (bpm) & Avg Stress",
+    sleep_bb: {
+      tab: "Sleep & Body Battery",
+      subtitle: "Sleep Score & Daily Peak Body Battery (0–100)",
+      type: "line",
+      fixedMax: 100,
+      series: [
+        { key: "sleep_score", label: "Sleep Score", color: "#a78bfa" },
+        { key: "body_battery_highest", label: "Peak Body Battery", color: "#38bdf8" },
+      ],
+    },
+    hrv_rhr: {
+      tab: "HRV & RHR",
+      subtitle: "Overnight HRV (ms) & Resting Heart Rate (bpm)",
       type: "line",
       series: [
+        { key: "hrv_last_night_avg", label: "HRV (ms)", color: "#34d399" },
         { key: "rhr", label: "RHR (bpm)", color: "#fb7185" },
+      ],
+    },
+    rhr_stress: {
+      tab: "Stress & Peak HR",
+      subtitle: "Average Stress (0–100) & Daily Peak Heart Rate (bpm)",
+      type: "line",
+      series: [
         { key: "stress_avg", label: "Avg Stress", color: "#fbbf24" },
+        { key: "hr_max", label: "Peak HR (bpm)", color: "#fb7185" },
       ],
     },
     steps: {
+      tab: "Steps",
       subtitle: "Daily Steps vs. Goal",
       type: "bar",
       series: [{ key: "steps", label: "Steps", color: "#34d399" }],
     },
     acute_load: {
+      tab: "Acute Load",
       subtitle: "Acute Training Load",
       type: "line",
       series: [{ key: "acute_load", label: "Acute Load", color: "#38bdf8" }],
     },
   };
 
+  function chartTabKeys(data) {
+    const keys = hasReadinessSupport(data)
+      ? ["readiness_sleep", "hrv_rhr", "rhr_stress", "steps"]
+      : ["sleep_bb", "hrv_rhr", "rhr_stress", "steps"];
+    if (hasAcuteLoadSupport(data)) keys.push("acute_load");
+    return keys;
+  }
+
+  function renderChartTabs(data) {
+    const tabsEl = $("chart-tabs");
+    const keys = chartTabKeys(data);
+    if (!state.chartMode || !keys.includes(state.chartMode)) {
+      state.chartMode = keys[0];
+    }
+    tabsEl.replaceChildren();
+    for (const k of keys) {
+      const active = k === state.chartMode;
+      tabsEl.appendChild(
+        el("button", {
+          type: "button",
+          role: "tab",
+          class: `seg-btn${active ? " active" : ""}`,
+          "data-chart": k,
+          "aria-selected": String(active),
+          text: ALL_CHART_CONFIGS[k].tab,
+        })
+      );
+    }
+  }
+
   function renderChart(data) {
+    renderChartTabs(data);
     const stage = $("chart-stage");
     const legend = $("chart-legend");
     stage.replaceChildren();
     legend.replaceChildren();
 
-    const cfg = CHART_CONFIGS[state.chartMode];
+    const cfg = ALL_CHART_CONFIGS[state.chartMode];
     $("chart-sub").textContent = cfg.subtitle;
 
     const rows = data.daily_metrics || [];
@@ -361,7 +521,7 @@
     const plotW = W - pad.left - pad.right;
     const plotH = H - pad.top - pad.bottom;
 
-    const minVal = cfg.type === "bar" ? 0 : Math.max(0, Math.floor(Math.min(...values) * 0.88));
+    const minVal = cfg.type === "bar" ? 0 : Math.max(0, Math.floor(Math.min(...values) * 0.85));
     const maxVal = cfg.fixedMax || Math.ceil(Math.max(...values) * 1.1) || 100;
     const span = Math.max(1, maxVal - minVal);
 
@@ -378,7 +538,6 @@
       "aria-label": cfg.subtitle,
     });
 
-    // Horizontal grid lines & Y axis labels
     const ticks = 4;
     for (let t = 0; t <= ticks; t++) {
       const val = Math.round(minVal + (span * t) / ticks);
@@ -389,7 +548,6 @@
       svg.appendChild(label);
     }
 
-    // X axis labels (show up to 6 evenly spaced dates)
     const step = Math.max(1, Math.ceil(rows.length / 6));
     rows.forEach((r, i) => {
       if (i % step === 0 || i === rows.length - 1) {
@@ -404,7 +562,6 @@
       }
     });
 
-    // Tooltip element
     const tooltip = el("div", { class: "chart-tooltip hidden" });
     stage.appendChild(tooltip);
 
@@ -412,7 +569,7 @@
       tooltip.textContent = text;
       tooltip.classList.remove("hidden");
       const rect = stage.getBoundingClientRect();
-      const left = Math.min(rect.width - 170, Math.max(8, evt.clientX - rect.left + 12));
+      const left = Math.min(rect.width - 190, Math.max(8, evt.clientX - rect.left + 12));
       const top = Math.max(8, evt.clientY - rect.top - 36);
       tooltip.style.left = `${left}px`;
       tooltip.style.top = `${top}px`;
@@ -445,7 +602,6 @@
         svg.appendChild(rect);
       });
 
-      // Goal dashed reference line if available
       const goalRow = [...rows].reverse().find((r) => r.steps_goal != null);
       if (goalRow) {
         const gy = yAt(goalRow.steps_goal);
@@ -472,7 +628,7 @@
         const pts = [];
         rows.forEach((r, i) => {
           if (r[s.key] != null) {
-            pts.push({ x: xAt(i), y: yAt(Number(r[s.key])), date: r.date, val: Number(r[s.key]) });
+            pts.push({ x: xAt(i), y: yAt(Number(r[s.key])), date: r.date, val: Number(r[s.key]), row: r });
           }
         });
         if (pts.length > 1) {
@@ -497,9 +653,10 @@
             stroke: "var(--bg-card)",
             "stroke-width": 1.8,
           });
-          dot.addEventListener("mousemove", (e) =>
-            showTip(e, `${p.date} · ${s.label}: ${Math.round(p.val * 10) / 10}`)
-          );
+          dot.addEventListener("mousemove", (e) => {
+            const extra = s.key === "hr_max" && p.row.hr_max_time ? ` @ ${p.row.hr_max_time}` : "";
+            showTip(e, `${p.date} · ${s.label}: ${Math.round(p.val * 10) / 10}${extra}`);
+          });
           dot.addEventListener("mouseleave", hideTip);
           svg.appendChild(dot);
         }
@@ -557,7 +714,7 @@
     const filtered = all.filter((a) => {
       if (sport && a.type !== sport) return false;
       if (query) {
-        const hay = `${a.date || ""} ${a.type || ""} ${fmtSport(a.type)}`.toLowerCase();
+        const hay = `${a.date || ""} ${a.name || ""} ${a.type || ""} ${fmtSport(a.type)}`.toLowerCase();
         if (!hay.includes(query)) return false;
       }
       return true;
@@ -568,16 +725,29 @@
     tbody.replaceChildren();
 
     if (!filtered.length) {
-      tbody.appendChild(el("tr", {}, [el("td", { colspan: "5", class: "empty-cell", text: "No matching activities." })]));
+      tbody.appendChild(el("tr", {}, [el("td", { colspan: "8", class: "empty-cell", text: "No matching activities." })]));
       return;
     }
 
     for (const a of filtered) {
+      const dateStr = a.start_time ? `${a.date} ${a.start_time}` : (a.date || "—");
+      const hrStr = a.avg_hr != null
+        ? `${a.avg_hr}${a.max_hr != null ? ` / ${a.max_hr}` : ""} bpm`
+        : "—";
+      const actCell = el("td", {}, [
+        el("span", { class: "pill pill-accent", text: fmtSport(a.type) }),
+        a.name && a.name.toLowerCase() !== fmtSport(a.type).toLowerCase()
+          ? el("span", { style: "margin-left: 8px; font-weight: 550;", text: a.name })
+          : null,
+      ]);
       tbody.appendChild(
         el("tr", {}, [
-          el("td", { text: a.date || "—" }),
-          el("td", {}, [el("span", { class: "pill pill-accent", text: fmtSport(a.type) })]),
+          el("td", { text: dateStr }),
+          actCell,
+          el("td", { class: "num", text: a.distance_km ? `${a.distance_km} km` : "—" }),
           el("td", { class: "num", text: fmtDuration(a.duration_mins) }),
+          el("td", { class: "num", text: hrStr }),
+          el("td", { class: "num", text: a.calories != null ? `${a.calories} kcal` : "—" }),
           makeTeCell(a.aerobic_te, "var(--accent)"),
           makeTeCell(a.anaerobic_te, "var(--violet)"),
         ])
@@ -671,30 +841,56 @@
   }
 
   function renderDailyTable(data) {
+    const thead = $("daily-thead");
     const tbody = $("daily-tbody");
     tbody.replaceChildren();
+
+    const showReadiness = hasReadinessSupport(data);
+    const cols = [
+      el("th", { text: "Date" }),
+      ...(showReadiness ? [el("th", { class: "num", text: "Readiness" })] : []),
+      el("th", { class: "num", text: "Sleep" }),
+      el("th", { class: "num", text: "HRV" }),
+      el("th", { class: "num", text: "RHR / Peak HR" }),
+      el("th", { class: "num", text: "Body Battery" }),
+      el("th", { class: "num", text: "Stress (Avg / Peak)" }),
+      el("th", { class: "num", text: "Steps" }),
+      el("th", { class: "num", text: "Active kcal" }),
+    ];
+    thead.replaceChildren(el("tr", {}, cols));
+
     const rows = [...(data.daily_metrics || [])].reverse();
     $("daily-table-count").textContent = `${rows.length} days`;
 
     for (const m of rows) {
-      const bb = m.body_battery_charged != null || m.body_battery_drained != null
-        ? `+${m.body_battery_charged ?? "?"} / -${m.body_battery_drained ?? "?"}`
+      const sleepStr = m.sleep_duration_mins != null
+        ? `${fmtDuration(m.sleep_duration_mins)}${m.sleep_score != null ? ` (${m.sleep_score})` : ""}`
+        : fmtNum(m.sleep_score);
+      const hrvStr = m.hrv_last_night_avg != null
+        ? `${m.hrv_last_night_avg} ms`
+        : (m.hrv_status || "—");
+      const hrStr = m.rhr != null || m.hr_max != null
+        ? `${m.rhr ?? "?"} / ${m.hr_max ?? "?"}${m.hr_max_time ? ` @ ${m.hr_max_time}` : ""}`
         : "—";
-      const stress = m.stress_avg != null ? `${m.stress_avg} (max ${m.stress_max ?? "?"})` : "—";
-      tbody.appendChild(
-        el("tr", {}, [
-          el("td", { text: m.date }),
-          el("td", { class: "num", text: fmtNum(m.training_readiness) }),
-          el("td", { class: "num", text: fmtNum(m.sleep_score) }),
-          el("td", { class: "num", text: fmtNum(m.rhr, m.rhr != null ? " bpm" : "") }),
-          el("td", { text: m.hrv_status || "—" }),
-          el("td", { class: "num", text: m.acute_load != null ? String(Math.round(m.acute_load)) : "—" }),
-          el("td", { class: "num", text: bb }),
-          el("td", { class: "num", text: stress }),
-          el("td", { class: "num", text: fmtNum(m.steps) }),
-          el("td", { class: "num", text: fmtNum(m.intensity_minutes_weekly) }),
-        ])
-      );
+      const bbStr = m.body_battery_lowest != null && m.body_battery_highest != null
+        ? `${m.body_battery_lowest}–${m.body_battery_highest}`
+        : (m.body_battery_charged != null ? `+${m.body_battery_charged}/-${m.body_battery_drained ?? "?"}` : "—");
+      const stressStr = m.stress_avg != null
+        ? `${m.stress_avg} / ${m.stress_max ?? "?"}${m.stress_max_time ? ` @ ${m.stress_max_time}` : ""}`
+        : "—";
+
+      const cells = [
+        el("td", { text: m.date }),
+        ...(showReadiness ? [el("td", { class: "num", text: fmtNum(m.training_readiness) })] : []),
+        el("td", { class: "num", text: sleepStr }),
+        el("td", { class: "num", text: hrvStr }),
+        el("td", { class: "num", text: hrStr }),
+        el("td", { class: "num", text: bbStr }),
+        el("td", { class: "num", text: stressStr }),
+        el("td", { class: "num", text: fmtNum(m.steps) }),
+        el("td", { class: "num", text: fmtNum(m.calories_active) }),
+      ];
+      tbody.appendChild(el("tr", {}, cells));
     }
   }
 
@@ -764,12 +960,12 @@
   }
 
   $("btn-dsw").addEventListener("click", () => {
-    askGemini({ action: "dsw" }, "Asking Gemini to explain today's readiness…");
+    askGemini({ action: "dsw" }, "Asking Gemini to evaluate today's readiness…");
   });
 
   $("btn-hero-dsw").addEventListener("click", () => {
     $("coach-output").scrollIntoView({ behavior: "smooth", block: "center" });
-    askGemini({ action: "dsw" }, "Asking Gemini to explain today's readiness…");
+    askGemini({ action: "dsw" }, "Asking Gemini to evaluate today's readiness…");
   });
 
   $("form-swap").addEventListener("submit", (e) => {
@@ -791,11 +987,6 @@
     const btn = e.target.closest("[data-chart]");
     if (!btn) return;
     state.chartMode = btn.dataset.chart;
-    for (const b of $("chart-tabs").querySelectorAll(".seg-btn")) {
-      const active = b === btn;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", String(active));
-    }
     if (state.data) renderChart(state.data);
   });
 

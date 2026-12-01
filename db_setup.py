@@ -18,10 +18,30 @@ from contextlib import contextmanager
 DB_PATH = os.getenv("DATABASE_PATH", "garmin_data.db")
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS device_profile (
+    device_id                    INTEGER PRIMARY KEY,
+    display_name                 TEXT,          -- e.g. "Forerunner 165", "Forerunner 965"
+    application_key              TEXT,          -- e.g. "forerunner165"
+    is_primary                   INTEGER,       -- 1 for primary wearable/training device
+    training_readiness_capable   INTEGER,       -- 0/1
+    training_status_capable      INTEGER,       -- 0/1
+    acute_load_capable           INTEGER,       -- 0/1
+    hrv_status_capable           INTEGER,       -- 0/1
+    sleep_score_capable          INTEGER,       -- 0/1
+    body_battery_capable         INTEGER,       -- 0/1
+    stress_capable               INTEGER,       -- 0/1
+    vo2max_run_capable           INTEGER,       -- 0/1
+    vo2max_bike_capable          INTEGER,       -- 0/1
+    race_predictions_capable     INTEGER,       -- 0/1
+    respiration_capable          INTEGER,       -- 0/1
+    pulse_ox_capable             INTEGER,       -- 0/1
+    updated_at                   TEXT           -- ISO timestamp of last sync
+);
+
 CREATE TABLE IF NOT EXISTS daily_metrics (
     date                          TEXT PRIMARY KEY,  -- YYYY-MM-DD
     rhr                           INTEGER,            -- resting heart rate (bpm)
-    hrv_status                    TEXT,               -- e.g. BALANCED / UNBALANCED / LOW
+    hrv_status                    TEXT,               -- e.g. BALANCED / UNBALANCED / LOW / NONE
     sleep_score                   INTEGER,
     training_readiness            INTEGER,
     acute_load                    REAL,
@@ -33,16 +53,50 @@ CREATE TABLE IF NOT EXISTS daily_metrics (
     steps                         INTEGER,
     steps_goal                    INTEGER,
     intensity_minutes_weekly      INTEGER,            -- weighted moderate+2x vigorous, week-to-date
-    intensity_minutes_weekly_goal INTEGER
+    intensity_minutes_weekly_goal INTEGER,
+    hr_min                        INTEGER,            -- daily lowest HR (bpm)
+    hr_max                        INTEGER,            -- daily highest HR (bpm)
+    hr_max_time                   TEXT,               -- local HH:MM of peak HR
+    stress_max_time               TEXT,               -- local HH:MM of peak stress
+    stress_rest_mins              INTEGER,            -- minutes in rest stress state
+    stress_low_mins               INTEGER,            -- minutes in low stress state
+    stress_medium_mins            INTEGER,            -- minutes in medium stress state
+    stress_high_mins              INTEGER,            -- minutes in high stress state
+    sleep_duration_mins           INTEGER,            -- total sleep duration (minutes)
+    sleep_deep_mins               INTEGER,
+    sleep_light_mins              INTEGER,
+    sleep_rem_mins                INTEGER,
+    sleep_awake_mins              INTEGER,
+    sleep_start_local             TEXT,               -- local HH:MM bedtime
+    sleep_end_local               TEXT,               -- local HH:MM wake time
+    hrv_last_night_avg            INTEGER,            -- overnight average HRV (ms)
+    hrv_weekly_avg                INTEGER,            -- 7-day average HRV (ms)
+    hrv_feedback                  TEXT,               -- e.g. BALANCED / ONBOARDING_1
+    body_battery_highest          INTEGER,            -- daily peak Body Battery (0-100)
+    body_battery_lowest           INTEGER,            -- daily lowest Body Battery (0-100)
+    calories_total                INTEGER,
+    calories_active               INTEGER,
+    floors_ascended               REAL,
+    respiration_avg               REAL,               -- breaths per minute
+    spo2_avg                      REAL,               -- average SpO2 (%)
+    vo2max_running                REAL                -- running VO2 Max (mL/kg/min)
 );
 
 CREATE TABLE IF NOT EXISTS activities (
-    activity_id     INTEGER PRIMARY KEY,
-    date            TEXT NOT NULL,              -- YYYY-MM-DD, derived from startTimeLocal
-    type            TEXT,
-    duration_mins   REAL,
-    aerobic_te      REAL,
-    anaerobic_te    REAL
+    activity_id      INTEGER PRIMARY KEY,
+    date             TEXT NOT NULL,              -- YYYY-MM-DD, derived from startTimeLocal
+    type             TEXT,
+    duration_mins    REAL,
+    aerobic_te       REAL,
+    anaerobic_te     REAL,
+    name             TEXT,                       -- activityName from Garmin Connect
+    start_time       TEXT,                       -- local HH:MM
+    distance_km      REAL,
+    avg_hr           INTEGER,
+    max_hr           INTEGER,
+    calories         INTEGER,
+    elevation_gain_m REAL,
+    training_load    REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_activities_date ON activities (date);
@@ -102,14 +156,51 @@ _NEW_DAILY_METRICS_COLUMNS = {
     "steps_goal": "INTEGER",
     "intensity_minutes_weekly": "INTEGER",
     "intensity_minutes_weekly_goal": "INTEGER",
+    "hr_min": "INTEGER",
+    "hr_max": "INTEGER",
+    "hr_max_time": "TEXT",
+    "stress_max_time": "TEXT",
+    "stress_rest_mins": "INTEGER",
+    "stress_low_mins": "INTEGER",
+    "stress_medium_mins": "INTEGER",
+    "stress_high_mins": "INTEGER",
+    "sleep_duration_mins": "INTEGER",
+    "sleep_deep_mins": "INTEGER",
+    "sleep_light_mins": "INTEGER",
+    "sleep_rem_mins": "INTEGER",
+    "sleep_awake_mins": "INTEGER",
+    "sleep_start_local": "TEXT",
+    "sleep_end_local": "TEXT",
+    "hrv_last_night_avg": "INTEGER",
+    "hrv_weekly_avg": "INTEGER",
+    "hrv_feedback": "TEXT",
+    "body_battery_highest": "INTEGER",
+    "body_battery_lowest": "INTEGER",
+    "calories_total": "INTEGER",
+    "calories_active": "INTEGER",
+    "floors_ascended": "REAL",
+    "respiration_avg": "REAL",
+    "spo2_avg": "REAL",
+    "vo2max_running": "REAL",
+}
+
+_NEW_ACTIVITIES_COLUMNS = {
+    "name": "TEXT",
+    "start_time": "TEXT",
+    "distance_km": "REAL",
+    "avg_hr": "INTEGER",
+    "max_hr": "INTEGER",
+    "calories": "INTEGER",
+    "elevation_gain_m": "REAL",
+    "training_load": "REAL",
 }
 
 
-def _migrate_daily_metrics(conn: sqlite3.Connection) -> None:
-    existing = {row[1] for row in conn.execute("PRAGMA table_info(daily_metrics)")}
-    for column, col_type in _NEW_DAILY_METRICS_COLUMNS.items():
+def _migrate_table_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for column, col_type in columns.items():
         if column not in existing:
-            conn.execute(f"ALTER TABLE daily_metrics ADD COLUMN {column} {col_type}")
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
 
 @contextmanager
@@ -137,7 +228,8 @@ def init_db(db_path: str = DB_PATH) -> None:
     """Create all tables if they don't exist yet, and migrate older databases."""
     with get_connection(db_path) as conn:
         conn.executescript(SCHEMA)
-        _migrate_daily_metrics(conn)
+        _migrate_table_columns(conn, "daily_metrics", _NEW_DAILY_METRICS_COLUMNS)
+        _migrate_table_columns(conn, "activities", _NEW_ACTIVITIES_COLUMNS)
 
 
 if __name__ == "__main__":

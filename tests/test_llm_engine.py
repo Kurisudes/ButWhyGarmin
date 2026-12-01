@@ -1,3 +1,7 @@
+from types import SimpleNamespace
+
+from google.genai import errors
+
 import db_setup
 import llm_engine
 
@@ -60,3 +64,141 @@ def test_upcoming_races_only_returns_future_races(db_path):
         )
     races = llm_engine.get_upcoming_races(db_path, as_of="2026-03-01")
     assert [r["title"] for r in races] == ["Next race", "Later race"]
+
+
+def test_model_chain_deduplicates_preserving_order(monkeypatch):
+    monkeypatch.setattr(llm_engine, "MODEL", "gemini-3.5-flash")
+    monkeypatch.setattr(
+        llm_engine,
+        "FALLBACK_MODELS",
+        ("gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"),
+    )
+    assert llm_engine._model_chain() == [
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+
+
+def test_ask_llm_falls_back_on_503(monkeypatch):
+    monkeypatch.setattr(llm_engine, "MODEL", "primary-model")
+    monkeypatch.setattr(llm_engine, "FALLBACK_MODELS", ("backup-model",))
+
+    tried = []
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            tried.append(model)
+            if model == "primary-model":
+                raise errors.ServerError(503, {"error": {"message": "high demand"}}, None)
+            return SimpleNamespace(text="Fallback reply")
+
+    monkeypatch.setattr(llm_engine, "_get_client", lambda: SimpleNamespace(models=_FakeModels()))
+
+    assert llm_engine.ask_llm("hello") == "Fallback reply"
+    assert tried == ["primary-model", "backup-model"]
+
+
+def test_ask_llm_does_not_failover_on_400(monkeypatch):
+    monkeypatch.setattr(llm_engine, "MODEL", "primary-model")
+    monkeypatch.setattr(llm_engine, "FALLBACK_MODELS", ("backup-model",))
+
+    tried = []
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            tried.append(model)
+            raise errors.ClientError(400, {"error": {"message": "bad request"}}, None)
+
+    monkeypatch.setattr(llm_engine, "_get_client", lambda: SimpleNamespace(models=_FakeModels()))
+
+    assert "rejected the request (400)" in llm_engine.ask_llm("hello")
+    assert tried == ["primary-model"]
+
+
+def test_ask_llm_returns_error_when_all_models_503(monkeypatch):
+    monkeypatch.setattr(llm_engine, "MODEL", "m1")
+    monkeypatch.setattr(llm_engine, "FALLBACK_MODELS", ("m2",))
+
+    tried = []
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            tried.append(model)
+            raise errors.ServerError(503, {"error": {"message": "high demand"}}, None)
+
+    monkeypatch.setattr(llm_engine, "_get_client", lambda: SimpleNamespace(models=_FakeModels()))
+
+    assert "having issues right now (503)" in llm_engine.ask_llm("hello")
+    assert tried == ["m1", "m2"]
+
+
+def test_ask_llm_falls_back_on_read_timeout(monkeypatch):
+    monkeypatch.setattr(llm_engine, "MODEL", "slow-model")
+    monkeypatch.setattr(llm_engine, "FALLBACK_MODELS", ("fast-model",))
+
+    class ReadTimeout(Exception):
+        pass
+
+    tried = []
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            tried.append(model)
+            if model == "slow-model":
+                raise ReadTimeout("The read operation timed out")
+            return SimpleNamespace(text="Fast reply")
+
+    monkeypatch.setattr(llm_engine, "_get_client", lambda: SimpleNamespace(models=_FakeModels()))
+
+    assert llm_engine.ask_llm("hello") == "Fast reply"
+    assert tried == ["slow-model", "fast-model"]
+
+
+def test_daily_context_adapts_to_watch_capabilities(db_path):
+    _insert_metrics(
+        db_path,
+        "2026-03-01",
+        rhr=56,
+        hr_max=145,
+        hr_max_time="14:15",
+        stress_avg=28,
+        stress_max=88,
+        stress_max_time="16:40",
+        sleep_score=82,
+        sleep_duration_mins=387,
+        hrv_last_night_avg=50,
+    )
+    with db_setup.get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO device_profile (
+                device_id, display_name, is_primary,
+                training_readiness_capable, acute_load_capable, training_status_capable
+            )
+            VALUES (165, 'Forerunner 165', 1, 0, 0, 0)
+            """
+        )
+
+    context_165 = llm_engine.build_daily_context("2026-03-01", db_path)
+    assert "Watch Model: Forerunner 165" in context_165
+    assert "Training Readiness:" not in context_165
+    assert "Acute Training Load:" not in context_165
+    assert "max 145 bpm at 14:15" in context_165
+    assert "max 88 at 16:40" in context_165
+    assert "6h 27m" in context_165
+    assert "overnight avg 50 ms" in context_165
+
+    with db_setup.get_connection(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE device_profile
+            SET display_name='Forerunner 965', training_readiness_capable=1, acute_load_capable=1
+            WHERE device_id=165
+            """
+        )
+
+    context_965 = llm_engine.build_daily_context("2026-03-01", db_path)
+    assert "Watch Model: Forerunner 965" in context_965
+    assert "Training Readiness:" in context_965
+    assert "Acute Training Load:" in context_965

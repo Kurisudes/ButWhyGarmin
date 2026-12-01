@@ -54,6 +54,7 @@ def _row_to_dict(row) -> dict | None:
 def get_dashboard_data(db_path: str = db_setup.DB_PATH, days: int = 30, activity_limit: int = 100) -> dict:
     """Query SQLite and return a JSON-serializable snapshot for the browser UI."""
     today = dt.date.today().isoformat()
+    device = llm_engine.get_device_profile(db_path)
     effective_date = llm_engine.resolve_metrics_date(today, db_path)
     latest_row = llm_engine.get_metrics_row(effective_date, db_path) if effective_date else None
 
@@ -127,6 +128,7 @@ def get_dashboard_data(db_path: str = db_setup.DB_PATH, days: int = 30, activity
     return {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "today": today,
+        "device": device,
         "effective_date": effective_date,
         "latest_metrics": _row_to_dict(latest_row),
         "daily_metrics": daily_series,
