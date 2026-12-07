@@ -150,7 +150,9 @@
           <div class="segmented" role="tablist" aria-label="Memory view selector" id="memory-tabs">
             <button type="button" role="tab" class="seg-btn active" data-memtab="facts" aria-selected="true">Saved Facts</button>
             <button type="button" role="tab" class="seg-btn" data-memtab="history" aria-selected="false">Recent Chat</button>
+            <button type="button" role="tab" class="seg-btn" data-memtab="traces" aria-selected="false">Agent Traces</button>
           </div>
+          <button id="btn-refresh-traces" class="btn btn-ghost hidden" type="button">Refresh</button>
           <button id="btn-clear-all-history" class="btn btn-ghost hidden" type="button">Clear All Chat</button>
         </div>
       </div>
@@ -168,6 +170,12 @@
       <div id="memory-history-view" class="hidden">
         <div id="history-list" class="list-stack">
           <p class="empty-state">No recent conversation history in the last 24 hours.</p>
+        </div>
+      </div>
+
+      <div id="memory-traces-view" class="hidden">
+        <div id="traces-list" class="list-stack">
+          <p class="empty-state">No agent tool traces recorded yet. Send a message in Telegram or Web to see each ping-pong step.</p>
         </div>
       </div>
     </section>

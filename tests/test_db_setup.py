@@ -17,6 +17,7 @@ def test_init_db_creates_all_tables(db_path):
         "chat_history",
         "sync_meta",
         "proactive_notifications",
+        "agent_traces",
     } <= tables
 
 

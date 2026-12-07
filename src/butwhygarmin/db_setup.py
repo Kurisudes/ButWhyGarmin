@@ -146,6 +146,9 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS athlete_memory (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     fact       TEXT NOT NULL,
+    category   TEXT NOT NULL DEFAULT 'general',
+    source     TEXT NOT NULL DEFAULT 'manual',  -- 'manual' or 'auto'
+    expires_at TEXT,                            -- optional YYYY-MM-DD expiry for temporary facts
     created_at TEXT NOT NULL
 );
 
@@ -179,6 +182,23 @@ CREATE TABLE IF NOT EXISTS proactive_notifications (
 );
 
 CREATE INDEX IF NOT EXISTS idx_proactive_date ON proactive_notifications (sent_date, category);
+
+-- Bounded execution traces of agentic ping-pong turns (tool calls, tool
+-- results, latency, model used, receipts, and final reply) for inspection
+-- in the local web dashboard.
+CREATE TABLE IF NOT EXISTS agent_traces (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at    TEXT NOT NULL,
+    session_id    TEXT,
+    user_message  TEXT NOT NULL,
+    model_used    TEXT,
+    rounds        INTEGER NOT NULL DEFAULT 1,
+    duration_ms   INTEGER NOT NULL DEFAULT 0,
+    steps_json    TEXT NOT NULL DEFAULT '[]',
+    receipts_json TEXT NOT NULL DEFAULT '[]',
+    final_reply   TEXT NOT NULL DEFAULT '',
+    error         TEXT
+);
 """
 
 # Columns added after the initial release. SQLite's ALTER TABLE has no
@@ -234,6 +254,12 @@ _NEW_ACTIVITIES_COLUMNS = {
     "training_load": "REAL",
 }
 
+_NEW_ATHLETE_MEMORY_COLUMNS = {
+    "category": "TEXT NOT NULL DEFAULT 'general'",
+    "source": "TEXT NOT NULL DEFAULT 'manual'",
+    "expires_at": "TEXT",
+}
+
 
 def _migrate_table_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
     existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -269,6 +295,7 @@ def init_db(db_path: str = DB_PATH) -> None:
         conn.executescript(SCHEMA)
         _migrate_table_columns(conn, "daily_metrics", _NEW_DAILY_METRICS_COLUMNS)
         _migrate_table_columns(conn, "activities", _NEW_ACTIVITIES_COLUMNS)
+        _migrate_table_columns(conn, "athlete_memory", _NEW_ATHLETE_MEMORY_COLUMNS)
 
 
 if __name__ == "__main__":

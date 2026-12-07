@@ -456,7 +456,12 @@ async def memory_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     lines = ["<b>Saved Coach Memory</b>"]
     for item in items:
-        lines.append(f"• <b>#{item['id']}</b> {html.escape(item['fact'])}")
+        cat = item.get("category") or "general"
+        src = " · auto" if item.get("source") == "auto" else ""
+        exp = f" · until {item['expires_at']}" if item.get("expires_at") else ""
+        lines.append(
+            f"• <b>#{item['id']}</b> <i>[{html.escape(cat)}{src}{exp}]</i> {html.escape(item['fact'])}"
+        )
     lines.append("\nDelete one with <code>/forget &lt;id&gt;</code> or clear all with <code>/forget all</code>.")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 

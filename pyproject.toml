@@ -16,11 +16,15 @@ dependencies = [
     "keyring>=25.0",
 ]
 
+[project.optional-dependencies]
+mcp = ["mcp>=1.2"]
+
 [project.scripts]
 butwhygarmin = "butwhygarmin.main:main"
 butwhygarmin-web = "butwhygarmin.web_dashboard:main"
 butwhygarmin-secrets = "butwhygarmin.secrets_store:main"
 butwhygarmin-sync = "butwhygarmin.garmin_sync:cli_main"
+butwhygarmin-mcp = "butwhygarmin.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

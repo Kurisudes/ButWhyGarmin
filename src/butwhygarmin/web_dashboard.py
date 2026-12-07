@@ -237,6 +237,17 @@ def create_server(
                 )
                 return
 
+            if path == "/api/traces":
+                params = parse_qs(parsed.query)
+                try:
+                    limit = max(1, min(100, int(params.get("limit", ["25"])[0])))
+                except ValueError:
+                    self._send_json({"error": "Invalid limit parameter."}, HTTPStatus.BAD_REQUEST)
+                    return
+                traces = memory_store.list_agent_traces(limit=limit, db_path=db_path)
+                self._send_json({"traces": traces})
+                return
+
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802

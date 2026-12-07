@@ -1,24 +1,46 @@
 """
 llm_engine.py
 
-LLM orchestration layer. Reads structured Garmin data, device capabilities,
-long-term athlete memory, and short-term conversation history out of SQLite,
-formats a lean plain-text prompt, and sends it to Google Gemini.
+LLM orchestration layer for ButWhyGarmin.
 
-Uses the `google-genai` SDK with fast per-model failover across
-`GEMINI_FALLBACK_MODELS` on transient capacity/rate-limit spikes or timeouts.
+Provides two invocation modes backed by the same fast per-model failover chain:
+  1. `run_agent_turn()` / `answer_question()` — agentic ping-pong tool-calling
+     loop over `butwhygarmin.tools.ToolSession`. Sends only lean baseline
+     context (today's date, saved memories, recent chat history, user message)
+     and lets Gemini fetch Garmin data on demand and save/update/delete
+     personal memories automatically with subtle `🧠 Noted: ...` receipts.
+  2. `ask_llm()` / `explain_dsw()` / `swap_workout()` — single-shot grounded
+     prompts for structured commands and proactive coaching messages.
 """
 
 import datetime as dt
 import logging
 import os
+import time
 
 from google import genai
 from google.genai import errors, types
 
-from butwhygarmin import memory_store, secrets_store
+from butwhygarmin import memory_store, secrets_store, tools
 from butwhygarmin.db_setup import DB_PATH, get_connection
 from butwhygarmin.garmin_sync import PR_TYPE_LABELS
+
+# Re-export shared read/formatting helpers from tools.py for backwards compatibility.
+_METRIC_COLUMNS = tools.METRIC_COLUMNS
+_fmt = tools.fmt
+_format_seconds = tools.format_seconds
+_format_minutes = tools.format_minutes
+_format_body_battery = tools.format_body_battery
+_format_sleep_summary = tools.format_sleep_summary
+_format_hrv_summary = tools.format_hrv_summary
+_format_hr_range = tools.format_hr_range
+_format_stress_summary = tools.format_stress_summary
+_format_activity_line = tools.format_activity_line
+get_device_profile = tools.get_device_profile
+device_supports = tools.device_supports
+get_metrics_row = tools.get_metrics_row
+resolve_metrics_date = tools.resolve_metrics_date
+get_upcoming_races = tools.get_upcoming_races
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +54,7 @@ FALLBACK_MODELS = tuple(
 # HTTP status codes that warrant trying the next model in the fallback chain
 # (transient capacity/rate-limit spikes or retired model IDs).
 _FAILOVER_STATUS_CODES = {404, 429, 500, 502, 503, 504}
+DEFAULT_MAX_TOOL_ROUNDS = 5
 
 
 def _is_transient_transport_error(exc: Exception) -> bool:
@@ -43,13 +66,21 @@ def _is_transient_transport_error(exc: Exception) -> bool:
 
 
 SYSTEM_PROMPT = (
-    "You are a direct, knowledgeable exercise physiologist and personal training coach. "
-    "Answer ONLY what the athlete asked — clearly and concisely, without filler or repetition. "
-    "Do NOT mention their watch model, list unsupported watch features, or repeat unrelated metrics "
-    "unless directly relevant to the question. "
-    "Stay strictly grounded in the provided Garmin data and athlete notes: never invent, estimate, "
-    "or hallucinate missing values. If data required to answer the question is missing, state "
-    "briefly and plainly what is missing."
+    "You are a concise, grounded personal health, training, and life assistant. "
+    "Answer ONLY what the user asked — directly, clearly, and without filler or repetition.\n\n"
+    "Tools & Grounding:\n"
+    "- Call your tools to inspect Garmin metrics, activities, race predictions/PRs, calendar events, "
+    "or device info ONLY when needed to answer the user's message.\n"
+    "- Never invent, estimate, or hallucinate missing numbers. If required data is missing even "
+    "after checking tools, state briefly and plainly what is missing.\n"
+    "- Do NOT mention things which the user most likely already knows about.\n\n"
+    "Automatic Memory:\n"
+    "- Whenever the user shares a durable personal fact, training goal, injury, health issue, habit, "
+    "routine, schedule, or preference not already listed in 'Saved personal memory', proactively call "
+    "`save_memory` (or `update_memory` / `delete_memory` using its existing [#id] if a saved fact "
+    "changed or was resolved).\n"
+    "- Set `expires_in_days` for temporary states (e.g., a cold, short-term soreness, a trip).\n"
+    "- Do NOT save pure questions, greetings, or transient small talk."
 )
 
 _client = None
@@ -76,9 +107,8 @@ def _get_client() -> genai.Client:
                 "GEMINI_API_KEY not found in OS Keychain or environment. "
                 "Run `python -m butwhygarmin.secrets_store setup` to configure it securely."
             )
-        # Fail fast per model (attempts=1) so ask_llm() can immediately fail
-        # over to the next model in _model_chain() instead of blocking ~45s
-        # retrying a single overloaded model with exponential backoff.
+        # Fail fast per model (attempts=1) so failover moves immediately to the
+        # next model in _model_chain() instead of blocking ~45s on one tier.
         _client = genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(
@@ -89,221 +119,15 @@ def _get_client() -> genai.Client:
     return _client
 
 
-def _fmt(value, unit: str = "") -> str:
-    if value is None:
-        return "Not available"
-    return f"{value}{unit}"
-
-
-def _format_seconds(value) -> str:
-    """Render a duration in seconds as H:MM:SS / M:SS -- precomputed here so
-    the LLM isn't left doing unit-conversion arithmetic on raw seconds."""
-    if value is None:
-        return "Not available"
-    total_seconds = int(round(value))
-    hours, remainder = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{seconds:02d}"
-    return f"{minutes}:{seconds:02d}"
-
-
-def _format_minutes(value) -> str:
-    if value is None:
-        return "Not available"
-    total = int(round(value))
-    hours, mins = divmod(total, 60)
-    if hours:
-        return f"{hours}h {mins:02d}m"
-    return f"{mins}m"
-
-
-def _format_body_battery(charged, drained, highest=None, lowest=None) -> str:
-    parts = []
-    if highest is not None or lowest is not None:
-        parts.append(f"range {_fmt(lowest)}–{_fmt(highest)}")
-    if charged is not None or drained is not None:
-        parts.append(f"+{_fmt(charged)} charged / -{_fmt(drained)} drained")
-    return ", ".join(parts) if parts else "Not available"
-
-
-def _format_sleep_summary(row) -> str:
-    parts = []
-    if row["sleep_score"] is not None:
-        parts.append(f"score {row['sleep_score']}/100")
-    if row["sleep_duration_mins"] is not None:
-        parts.append(_format_minutes(row["sleep_duration_mins"]))
-    if row["sleep_start_local"] and row["sleep_end_local"]:
-        parts.append(f"{row['sleep_start_local']}–{row['sleep_end_local']}")
-    stages = []
-    for key, label in (
-        ("sleep_deep_mins", "deep"),
-        ("sleep_light_mins", "light"),
-        ("sleep_rem_mins", "REM"),
-        ("sleep_awake_mins", "awake"),
-    ):
-        if row[key] is not None:
-            stages.append(f"{label} {_format_minutes(row[key])}")
-    if stages:
-        parts.append(f"({', '.join(stages)})")
-    return " ".join(parts) if parts else "Not available"
-
-
-def _format_hrv_summary(row) -> str:
-    parts = []
-    if row["hrv_last_night_avg"] is not None:
-        parts.append(f"overnight avg {row['hrv_last_night_avg']} ms")
-    if row["hrv_weekly_avg"] is not None:
-        parts.append(f"7d avg {row['hrv_weekly_avg']} ms")
-    if row["hrv_status"] and row["hrv_status"] != "NONE":
-        parts.append(f"status {row['hrv_status']}")
-    elif row["hrv_feedback"] and "ONBOARDING" in row["hrv_feedback"].upper():
-        parts.append("baseline still building")
-    return ", ".join(parts) if parts else "Not available"
-
-
-def _format_hr_range(row) -> str:
-    parts = [f"RHR {_fmt(row['rhr'], ' bpm')}"]
-    if row["hr_min"] is not None:
-        parts.append(f"min {row['hr_min']} bpm")
-    if row["hr_max"] is not None:
-        peak_time = f" at {row['hr_max_time']}" if row["hr_max_time"] else ""
-        parts.append(f"max {row['hr_max']} bpm{peak_time}")
-    return ", ".join(parts)
-
-
-def _format_stress_summary(row) -> str:
-    if row["stress_avg"] is None and row["stress_max"] is None:
-        return "Not available"
-    peak_time = f" at {row['stress_max_time']}" if row["stress_max_time"] else ""
-    base = f"avg {_fmt(row['stress_avg'])}, max {_fmt(row['stress_max'])}{peak_time}"
-    zones = []
-    for key, label in (
-        ("stress_rest_mins", "rest"),
-        ("stress_low_mins", "low"),
-        ("stress_medium_mins", "med"),
-        ("stress_high_mins", "high"),
-    ):
-        if row[key] is not None:
-            zones.append(f"{label} {_format_minutes(row[key])}")
-    return f"{base} ({', '.join(zones)})" if zones else base
-
-
-def _format_activity_line(act) -> str:
-    when = f"{act['date']} {act['start_time']}" if act["start_time"] else act["date"]
-    label = (
-        f"{act['name']} ({act['type']})"
-        if act["name"] and act["type"] and act["name"].lower() != act["type"].replace("_", " ").lower()
-        else (act["name"] or _fmt(act["type"]))
-    )
-    parts = [when, label, _fmt(act["duration_mins"], " min")]
-    if act["distance_km"]:
-        parts.append(f"{act['distance_km']} km")
-    if act["avg_hr"] is not None:
-        hr_str = f"HR {act['avg_hr']}" + (f"/{act['max_hr']}" if act["max_hr"] is not None else "") + " bpm"
-        parts.append(hr_str)
-    if act["calories"] is not None:
-        parts.append(f"{act['calories']} kcal")
-    if act["elevation_gain_m"]:
-        parts.append(f"+{act['elevation_gain_m']}m elev")
-    parts.append(f"Aerobic TE: {_fmt(act['aerobic_te'])}")
-    parts.append(f"Anaerobic TE: {_fmt(act['anaerobic_te'])}")
-    if act["training_load"] is not None:
-        parts.append(f"Load: {act['training_load']}")
-    return " | ".join(parts)
-
-
-# Kept in sync with garmin_sync._METRIC_COLUMNS -- excludes steps_goal and
-# intensity_minutes_weekly_goal (static weekly targets, populated even on
-# an otherwise-empty day).
-_METRIC_COLUMNS = (
-    "rhr",
-    "hrv_status",
-    "hrv_last_night_avg",
-    "sleep_score",
-    "sleep_duration_mins",
-    "training_readiness",
-    "acute_load",
-    "dsw_prompt",
-    "body_battery_charged",
-    "body_battery_drained",
-    "body_battery_highest",
-    "stress_avg",
-    "stress_max",
-    "steps",
-    "intensity_minutes_weekly",
-    "hr_max",
-    "calories_active",
-)
-
-
-def get_device_profile(db_path: str = DB_PATH) -> dict | None:
-    """Return the primary synced Garmin device & capability flags, or None."""
-    with get_connection(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM device_profile ORDER BY is_primary DESC, updated_at DESC LIMIT 1"
-        ).fetchone()
-    return dict(row) if row is not None else None
-
-
-def device_supports(device: dict | None, capability: str) -> bool:
-    """True if `device` supports `capability` (fails open when device is unknown)."""
-    if not device:
-        return True
-    flag = device.get(capability)
-    if flag is None:
-        return True
-    return bool(flag)
-
-
-def get_metrics_row(date_str: str, db_path: str = DB_PATH):
-    """Return the raw daily_metrics sqlite3.Row for date_str, or None."""
-    with get_connection(db_path) as conn:
-        return conn.execute(
-            "SELECT * FROM daily_metrics WHERE date = ?", (date_str,)
-        ).fetchone()
-
-
-def resolve_metrics_date(requested_date: str, db_path: str = DB_PATH):
-    """
-    Return the date whose data should actually be used: requested_date
-    itself if it has at least one populated metric, otherwise the most
-    recent earlier date that does, otherwise None if nothing has ever
-    synced.
-    """
-    row = get_metrics_row(requested_date, db_path)
-    if row is not None and any(row[col] is not None for col in _METRIC_COLUMNS):
-        return requested_date
-
-    with get_connection(db_path) as conn:
-        fallback = conn.execute(
-            f"""
-            SELECT * FROM daily_metrics
-            WHERE date <= ?
-              AND ({" OR ".join(f"{col} IS NOT NULL" for col in _METRIC_COLUMNS)})
-            ORDER BY date DESC
-            LIMIT 1
-            """,
-            (requested_date,),
-        ).fetchone()
-    return fallback["date"] if fallback else None
-
-
-def get_upcoming_races(db_path: str = DB_PATH, as_of: str = None):
-    """Return future is_race=1 events on or after as_of (default: today), soonest first."""
-    as_of = as_of or dt.date.today().isoformat()
-    with get_connection(db_path) as conn:
-        return conn.execute(
-            "SELECT * FROM events WHERE is_race = 1 AND date >= ? ORDER BY date ASC",
-            (as_of,),
-        ).fetchall()
+# --------------------------------------------------------------------------
+# Context builders (used by /dsw, /swap, proactive coach, and web inspector)
+# --------------------------------------------------------------------------
 
 
 def build_daily_context(date_str: str, db_path: str = DB_PATH) -> str:
     """
-    Query the most recent daily_metrics row available on or before
-    date_str (see resolve_metrics_date), saved athlete notes, and recent
-    activity history, formatting them into a structured text block for Gemini.
+    Query the most recent daily_metrics row available on or before date_str,
+    saved athlete notes, and recent activity history into plain text.
     """
     effective_date = resolve_metrics_date(date_str, db_path)
     if effective_date is None:
@@ -390,8 +214,8 @@ def build_daily_context(date_str: str, db_path: str = DB_PATH) -> str:
 
 def build_full_context(db_path: str = DB_PATH, days: int = 30, activity_limit: int = 30) -> str:
     """
-    Broader history for open-ended questions ("how has my sleep trended",
-    "what time was my highest heart rate", "what's my running PR").
+    Full snapshot of synced Garmin data + saved memory (used by the web
+    dashboard's Gemini Context inspector and offline inspection).
     """
     device = get_device_profile(db_path)
     with get_connection(db_path) as conn:
@@ -502,65 +326,25 @@ def build_full_context(db_path: str = DB_PATH, days: int = 30, activity_limit: i
     return "\n".join(lines)
 
 
-def _with_session_history(prompt: str, session_id: str | None, db_path: str) -> str:
-    if not session_id:
-        return prompt
-    history_block = memory_store.format_history_for_prompt(session_id, db_path=db_path)
-    if not history_block:
-        return prompt
-    return f"{prompt}\n\n{history_block}"
+# --------------------------------------------------------------------------
+# Core failover & agentic ping-pong loop
+# --------------------------------------------------------------------------
 
 
 def _is_error_reply(text: str) -> bool:
     return text.startswith("Sorry, the coaching model") or text.startswith("The coaching model is")
 
 
-def _ask_and_remember(
-    prompt: str,
-    user_turn_label: str,
-    session_id: str | None = None,
-    db_path: str = DB_PATH,
-) -> str:
-    reply = ask_llm(prompt)
-    if session_id and reply and not _is_error_reply(reply):
-        try:
-            memory_store.record_turn(session_id, user_turn_label, reply, db_path=db_path)
-        except Exception:
-            logger.exception("Failed to persist chat history turn for session=%s", session_id)
-    return reply
-
-
-def answer_question(
-    question: str,
-    db_path: str = DB_PATH,
-    session_id: str | None = None,
-) -> str:
-    """Answer an open-ended question grounded in synced data, athlete memory, and recent chat."""
-    context = build_full_context(db_path)
-    prompt = _with_session_history(context, session_id, db_path)
-    prompt = (
-        f"{prompt}\n\n"
-        f"The athlete asks: {question}\n\n"
-        "Answer only what was asked, concisely, using the data above. "
-        "Do not repeat boilerplate or mention their watch model unless relevant. "
-        "If data needed to answer is missing, say so briefly instead of guessing."
-    )
-    return _ask_and_remember(prompt, question, session_id=session_id, db_path=db_path)
-
-
-def ask_llm(user_prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
+def _generate_with_failover(
+    contents, config: types.GenerateContentConfig
+) -> tuple[object | None, str | None, str | None]:
     """
-    Send a structured prompt to Gemini and return its plain-text reply.
-
-    Automatically fails over across `_model_chain()` on transient server/quota
-    errors (503/504/500/429), retired model IDs (404), or read/network timeouts.
+    Call `client.models.generate_content` across `_model_chain()`, failing over
+    immediately on transient HTTP errors (404/429/5xx) or timeouts.
+    Returns `(response, model_used, None)` on success or `(None, None, friendly_error_str)` on failure.
     """
     client = _get_client()
     models = _model_chain()
-    config = types.GenerateContentConfig(
-        system_instruction=system_prompt,
-        temperature=0.3,
-    )
 
     last_exc: Exception | None = None
     for idx, model_name in enumerate(models):
@@ -568,7 +352,7 @@ def ask_llm(user_prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
         try:
             response = client.models.generate_content(
                 model=model_name,
-                contents=user_prompt,
+                contents=contents,
                 config=config,
             )
         except errors.APIError as exc:
@@ -596,26 +380,264 @@ def ask_llm(user_prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
                 continue
             break
 
-        text = (response.text or "").strip()
         if idx > 0:
             logger.info("Gemini request succeeded via fallback model %s", model_name)
-        return text or "The model didn't return a text response."
+        return response, model_name, None
 
     assert last_exc is not None
     if isinstance(last_exc, errors.ClientError):
         if last_exc.code == 429:
             logger.exception("Gemini rate limit hit", exc_info=last_exc)
-            return "The coaching model is rate-limited right now -- try again shortly."
+            return None, None, "The coaching model is rate-limited right now -- try again shortly."
         logger.exception("Gemini client error", exc_info=last_exc)
-        return f"Sorry, the coaching model rejected the request ({last_exc.code})."
+        return None, None, f"Sorry, the coaching model rejected the request ({last_exc.code})."
     if isinstance(last_exc, errors.ServerError):
         logger.exception("Gemini server error", exc_info=last_exc)
-        return f"Sorry, the coaching model is having issues right now ({last_exc.code})."
+        return None, None, f"Sorry, the coaching model is having issues right now ({last_exc.code})."
     if isinstance(last_exc, errors.APIError):
         logger.exception("Gemini API error", exc_info=last_exc)
-        return f"Sorry, the coaching model returned an error ({last_exc.code})."
+        return None, None, f"Sorry, the coaching model returned an error ({last_exc.code})."
     logger.exception("Gemini request timed out or failed over network", exc_info=last_exc)
-    return "Sorry, the coaching model timed out -- try again shortly."
+    return None, None, "Sorry, the coaching model timed out -- try again shortly."
+
+
+def _build_gemini_tools(tool_session: tools.ToolSession) -> types.Tool:
+    declarations = [
+        types.FunctionDeclaration(
+            name=spec.name,
+            description=spec.description,
+            parameters_json_schema=spec.parameters,
+        )
+        for spec in tool_session.specs()
+    ]
+    return types.Tool(function_declarations=declarations)
+
+
+def _build_agent_initial_prompt(
+    user_message: str,
+    db_path: str,
+    session_id: str | None = None,
+) -> str:
+    today = dt.date.today()
+    parts = [f"Today's date: {today.isoformat()} ({today.strftime('%A')})"]
+
+    memory_block = memory_store.format_memories_for_prompt(db_path, today=today.isoformat())
+    if memory_block:
+        parts.append(memory_block)
+
+    if session_id:
+        history_block = memory_store.format_history_for_prompt(session_id, db_path=db_path)
+        if history_block:
+            parts.append(history_block)
+
+    parts.append(f"User message: {user_message}")
+    return "\n\n".join(parts)
+
+
+def run_agent_turn(
+    user_message: str,
+    db_path: str = DB_PATH,
+    session_id: str | None = None,
+    max_rounds: int = DEFAULT_MAX_TOOL_ROUNDS,
+    system_prompt: str = SYSTEM_PROMPT,
+) -> str:
+    """
+    Execute a bounded agentic ping-pong loop:
+      1. Send lean context (today's date, active memories, recent chat history,
+         user message) + tool declarations from `ToolSession`.
+      2. Whenever Gemini returns function calls, execute them locally against
+         SQLite and feed structured responses back until Gemini produces its
+         final text answer (or `max_rounds` is reached).
+      3. Append subtle receipts (e.g. `🧠 Noted: ...`) for any write actions
+         and persist the turn in `chat_history`.
+    """
+    tool_session = tools.ToolSession(db_path=db_path, memory_source="auto")
+    gemini_tool = _build_gemini_tools(tool_session)
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        temperature=0.3,
+        tools=[gemini_tool],
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    )
+
+    initial_text = _build_agent_initial_prompt(user_message, db_path=db_path, session_id=session_id)
+    logger.debug("Agent initial prompt:\n%s", initial_text)
+    contents: list[types.Content] = [
+        types.Content(role="user", parts=[types.Part.from_text(text=initial_text)])
+    ]
+
+    t_start = time.monotonic()
+    trace_steps: list[dict] = []
+    model_used: str | None = None
+    rounds_run = 0
+    final_text = ""
+
+    def _save_trace(reply_text: str, error_text: str | None = None) -> None:
+        try:
+            memory_store.record_agent_trace(
+                session_id=session_id,
+                user_message=user_message,
+                model_used=model_used,
+                rounds=max(1, rounds_run),
+                duration_ms=int((time.monotonic() - t_start) * 1000),
+                steps=trace_steps,
+                receipts=list(tool_session.receipts),
+                final_reply=reply_text,
+                error=error_text,
+                db_path=db_path,
+            )
+        except Exception:
+            logger.exception("Failed to record agent trace")
+
+    for round_idx in range(max_rounds):
+        rounds_run = round_idx + 1
+        t_round = time.monotonic()
+        response, used, err = _generate_with_failover(contents, config)
+        round_ms = int((time.monotonic() - t_round) * 1000)
+        if used:
+            model_used = used
+        if err is not None:
+            _save_trace("", error_text=err)
+            return err
+
+        function_calls = getattr(response, "function_calls", None) or []
+        if not function_calls:
+            final_text = (getattr(response, "text", None) or "").strip()
+            logger.info(
+                "Agent finished in %d round(s) (%d ms, model=%s, tools=%d)",
+                rounds_run,
+                int((time.monotonic() - t_start) * 1000),
+                model_used,
+                len(trace_steps),
+            )
+            break
+
+        # Append the model's function-call turn (preserving candidate content).
+        candidates = getattr(response, "candidates", None) or []
+        if candidates and getattr(candidates[0], "content", None) is not None:
+            contents.append(candidates[0].content)
+        else:
+            contents.append(
+                types.Content(
+                    role="model",
+                    parts=[
+                        types.Part.from_function_call(name=fc.name, args=dict(fc.args or {}))
+                        for fc in function_calls
+                    ],
+                )
+            )
+
+        response_parts = []
+        for fc in function_calls:
+            args = dict(fc.args or {})
+            t_tool = time.monotonic()
+            result = tool_session.execute(fc.name, args)
+            tool_ms = int((time.monotonic() - t_tool) * 1000)
+            preview = result.replace("\n", " | ")
+            if len(preview) > 180:
+                preview = preview[:180] + "..."
+            logger.info(
+                "Agent tool [round %d, llm=%dms, tool=%dms]: %s(%s) -> %s",
+                rounds_run,
+                round_ms,
+                tool_ms,
+                fc.name,
+                args,
+                preview,
+            )
+            logger.debug("Agent tool full result for %s:\n%s", fc.name, result)
+            trace_steps.append(
+                {
+                    "round": rounds_run,
+                    "tool": fc.name,
+                    "args": args,
+                    "result": result,
+                    "llm_ms": round_ms,
+                    "tool_ms": tool_ms,
+                }
+            )
+            response_parts.append(
+                types.Part.from_function_response(name=fc.name, response={"result": result})
+            )
+        contents.append(types.Content(role="user", parts=response_parts))
+    else:
+        # Exhausted tool rounds -- ask for a concise final answer without tools.
+        final_config = types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=0.3,
+        )
+        response, used, err = _generate_with_failover(contents, final_config)
+        if used:
+            model_used = used
+        if err is not None:
+            _save_trace("", error_text=err)
+            return err
+        final_text = (getattr(response, "text", None) or "").strip()
+
+    if not final_text:
+        final_text = (
+            "Done." if tool_session.receipts else "The model didn't return a text response."
+        )
+
+    if session_id and not _is_error_reply(final_text):
+        try:
+            memory_store.record_turn(session_id, user_message, final_text, db_path=db_path)
+        except Exception:
+            logger.exception("Failed to persist chat history turn for session=%s", session_id)
+
+    full_reply = (
+        f"{final_text}\n\n" + "\n".join(tool_session.receipts)
+        if tool_session.receipts
+        else final_text
+    )
+    _save_trace(full_reply)
+    return full_reply
+
+
+def ask_llm(user_prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
+    """Send a single-shot prompt to Gemini (no tools) and return its plain-text reply."""
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        temperature=0.3,
+    )
+    response, _used, err = _generate_with_failover(user_prompt, config)
+    if err is not None:
+        return err
+    text = (getattr(response, "text", None) or "").strip()
+    return text or "The model didn't return a text response."
+
+
+def _with_session_history(prompt: str, session_id: str | None, db_path: str) -> str:
+    if not session_id:
+        return prompt
+    history_block = memory_store.format_history_for_prompt(session_id, db_path=db_path)
+    if not history_block:
+        return prompt
+    return f"{prompt}\n\n{history_block}"
+
+
+def _ask_and_remember(
+    prompt: str,
+    user_turn_label: str,
+    session_id: str | None = None,
+    db_path: str = DB_PATH,
+) -> str:
+    reply = ask_llm(prompt)
+    if session_id and reply and not _is_error_reply(reply):
+        try:
+            memory_store.record_turn(session_id, user_turn_label, reply, db_path=db_path)
+        except Exception:
+            logger.exception("Failed to persist chat history turn for session=%s", session_id)
+    return reply
+
+
+def answer_question(
+    question: str,
+    db_path: str = DB_PATH,
+    session_id: str | None = None,
+) -> str:
+    """Answer an open-ended user message via the agentic ping-pong tool loop."""
+    return run_agent_turn(question, db_path=db_path, session_id=session_id)
 
 
 def explain_dsw(

@@ -10,13 +10,35 @@ All phases follow [MAINTAINABILITY.md](MAINTAINABILITY.md): single-responsibilit
 
 | Phase | Feature | Effort | Depends On | Primary Modules |
 | --- | --- | --- | --- | --- |
-| **Phase 1** | Automatic (Implicit) Memory | Small | `memory_store.py`, `llm_engine.py` | `memory_store.py`, `llm_engine.py`, `main.py` |
-| **Phase 2** | Daily Diary, Office/Carpool & Habit Tracking | Medium | `db_setup.py`, `web_dashboard.py` | `journal_store.py` (new), `llm_engine.py`, `web/` |
-| **Phase 3** | Smart Reminders (Contracts & Recurring Tasks) | Medium | `proactive_coach.py` scheduler | `reminder_store.py` (new), `main.py`, `web/` |
-| **Phase 4** | Home Assistant via Tailscale (Smart Scale Weight) | Medium | `secrets_store.py`, `db_setup.py` | `ha_sync.py` (new), `secrets_store.py`, `web/` |
-| **Phase 5** | NAS & Docker Deployment | Small–Medium | Phases 1–4 | `Dockerfile`, `docker-compose.yml`, `secrets_store.py`, `web_dashboard.py` |
+| **Phase 0** | Shared Tool Layer, Agentic Ping-Pong Loop & Optional MCP Server | Small–Medium | `llm_engine.py`, `memory_store.py` | `tools.py` (new), `llm_engine.py`, `mcp_server.py` (new) |
+| **Phase 1** | Automatic (Implicit) Memory | Small | Phase 0, `memory_store.py` | `db_setup.py`, `memory_store.py`, `tools.py`, `web/` |
+| **Phase 2** | Daily Diary, Office/Carpool & Habit Tracking | Medium | Phase 0, `db_setup.py`, `web_dashboard.py` | `journal_store.py` (new), `tools.py`, `web/` |
+| **Phase 3** | Smart Reminders (Contracts & Recurring Tasks) | Medium | Phase 0, `proactive_coach.py` scheduler | `reminder_store.py` (new), `tools.py`, `main.py`, `web/` |
+| **Phase 4** | Home Assistant via Tailscale (Smart Scale Weight) | Medium | `secrets_store.py`, `db_setup.py` | `ha_sync.py` (new), `tools.py`, `secrets_store.py`, `web/` |
+| **Phase 5** | NAS & Docker Deployment | Small–Medium | Phases 0–4 | `Dockerfile`, `docker-compose.yml`, `secrets_store.py`, `web_dashboard.py` |
 
-*(Note: Container-readiness conventions from Phase 5 — `/data`-friendly paths, `TZ`-aware timestamps, and `*_FILE` Docker secrets — will be respected throughout Phases 1–4 so moving to the NAS is drop-in.)*
+*(Note: Container-readiness conventions from Phase 5 — `/data`-friendly paths, `TZ`-aware timestamps, and `*_FILE` Docker secrets — will be respected throughout Phases 0–4 so moving to the NAS is drop-in.)*
+
+---
+
+## Phase 0: Shared Tool Layer, Agentic Ping-Pong Loop & Optional MCP Server
+
+**Goal:** Replace static 30-day prompt stuffing with a lean **agentic tool-calling loop ("ping-pong")** backed by a single pure-Python domain tool layer (`tools.py`) that powers both the in-process Telegram/Web Gemini agent and an optional **MCP server** (`mcp_server.py`).
+
+### Architecture
+```text
+                    src/butwhygarmin/tools.py
+              (pure, typed, offline-tested tool functions)
+                       /                    \
+                      ▼                      ▼
+       llm_engine.py (Agent Loop)     mcp_server.py (Optional FastMCP)
+       Direct Gemini tool calling     Connect Antigravity / Claude Desktop /
+       for Telegram & Web Dashboard   Cursor / NAS over Tailscale
+```
+
+- **Baseline prompt (lean):** Updated `SYSTEM_PROMPT` + `Today's date` + active `athlete_memory` (with IDs for updates/dedup) + recent `chat_history` + user message.
+- **On-demand ping-pong loop (`max_rounds=5`):** Model calls only the read/write tools needed (`get_garmin_metrics`, `get_activities`, `get_race_predictions_and_prs`, `get_upcoming_events`, `get_device_info`, `save_memory`, `update_memory`, `delete_memory`), with full multi-model failover on every round and transparent side-effect receipts (`🧠 Noted: ...`).
+- **Optional MCP server (`butwhygarmin-mcp`):** Wraps the exact same `tools.py` via `FastMCP` (stdio or Streamable HTTP).
 
 ---
 

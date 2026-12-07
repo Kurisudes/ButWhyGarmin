@@ -204,22 +204,84 @@ def test_daily_context_adapts_to_watch_capabilities(db_path):
 
 def test_answer_question_uses_memory_and_records_history(db_path, monkeypatch):
     _insert_metrics(db_path, "2026-03-01", rhr=50, sleep_score=85)
-    memory_store.add_memory("Training for a sub-50 10K in May", db_path=db_path)
+    memory_store.add_memory("Training for a sub-50 10K in May", db_path=db_path, category="goal")
 
-    captured_prompts = []
+    captured_contents = []
 
-    def _fake_ask_llm(prompt, system_prompt=llm_engine.SYSTEM_PROMPT):
-        captured_prompts.append(prompt)
-        return f"Reply #{len(captured_prompts)}"
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            captured_contents.append(contents)
+            return SimpleNamespace(text=f"Reply #{len(captured_contents)}", function_calls=[])
 
-    monkeypatch.setattr(llm_engine, "ask_llm", _fake_ask_llm)
+    monkeypatch.setattr(llm_engine, "_get_client", lambda: SimpleNamespace(models=_FakeModels()))
 
     first = llm_engine.answer_question("How was my sleep?", db_path=db_path, session_id="chat-1")
     second = llm_engine.answer_question("What about my goal?", db_path=db_path, session_id="chat-1")
 
     assert first == "Reply #1"
     assert second == "Reply #2"
-    assert "Today's date:" in captured_prompts[0]
-    assert "Training for a sub-50 10K in May" in captured_prompts[0]
-    assert "Athlete: How was my sleep?" in captured_prompts[1]
-    assert "Coach: Reply #1" in captured_prompts[1]
+    first_prompt = captured_contents[0][0].parts[0].text
+    second_prompt = captured_contents[1][0].parts[0].text
+    assert "Today's date:" in first_prompt
+    assert "Training for a sub-50 10K in May" in first_prompt
+    assert "User: How was my sleep?" in second_prompt
+    assert "Assistant: Reply #1" in second_prompt
+
+
+def test_run_agent_turn_executes_tools_and_appends_memory_receipt(db_path, monkeypatch):
+    _insert_metrics(db_path, "2026-03-01", rhr=54, sleep_score=87, sleep_duration_mins=480)
+
+    call_count = 0
+
+    class _FakeModels:
+        def generate_content(self, model, contents, config):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                # Round 1: model asks for Garmin metrics AND saves a personal fact automatically.
+                return SimpleNamespace(
+                    text=None,
+                    function_calls=[
+                        SimpleNamespace(name="get_garmin_metrics", args={"days": 3}),
+                        SimpleNamespace(
+                            name="save_memory",
+                            args={
+                                "fact": "Usually does intermittent fasting on Mondays",
+                                "category": "schedule",
+                            },
+                        ),
+                    ],
+                    candidates=[],
+                )
+            # Round 2: inspect that tool results were fed back and emit final answer.
+            tool_parts = contents[-1].parts
+            assert len(tool_parts) == 2
+            assert "87/100" in tool_parts[0].function_response.response["result"]
+            assert "Saved memory #" in tool_parts[1].function_response.response["result"]
+            return SimpleNamespace(
+                text="You slept 8h 00m (score 87/100) on 2026-03-01.",
+                function_calls=[],
+                candidates=[],
+            )
+
+    monkeypatch.setattr(llm_engine, "_get_client", lambda: SimpleNamespace(models=_FakeModels()))
+
+    reply = llm_engine.run_agent_turn(
+        "How was my sleep? By the way I usually do intermittent fasting on Mondays.",
+        db_path=db_path,
+        session_id="chat-agent",
+    )
+
+    assert call_count == 2
+    assert "You slept 8h 00m (score 87/100)" in reply
+    assert "🧠 Noted: Usually does intermittent fasting on Mondays" in reply
+    saved = memory_store.list_memories(db_path)
+    assert len(saved) == 1
+    assert saved[0]["source"] == "auto"
+    assert saved[0]["category"] == "schedule"
+
+    traces = memory_store.list_agent_traces(limit=5, db_path=db_path)
+    assert len(traces) == 1
+    assert traces[0]["rounds"] == 2
+    assert [s["tool"] for s in traces[0]["steps"]] == ["get_garmin_metrics", "save_memory"]
+    assert traces[0]["receipts"] == ["🧠 Noted: Usually does intermittent fasting on Mondays"]

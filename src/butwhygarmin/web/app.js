@@ -955,6 +955,7 @@
       if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
       renderMarkdown(out, payload.answer);
       loadMemories();
+      if (activeMemoryTab === "traces") loadTraces();
     } catch (err) {
       out.replaceChildren(el("p", { class: "empty-state", text: `Error: ${err.message}` }));
     }
@@ -1103,11 +1104,19 @@
         }
       });
 
+      const metaBits = [
+        `#${item.id}`,
+        item.category || "general",
+        item.source === "auto" ? "auto-remembered" : "manual",
+        item.expires_at ? `expires ${item.expires_at}` : null,
+        `saved ${item.created_at.slice(0, 10)}`,
+      ].filter(Boolean);
+
       list.appendChild(
         el("div", { class: "list-row" }, [
           el("div", {}, [
             el("div", { class: "list-title", text: item.fact }),
-            el("div", { class: "list-sub", text: `#${item.id} · saved ${item.created_at.slice(0, 10)}` }),
+            el("div", { class: "list-sub", text: metaBits.join(" · ") }),
           ]),
           el("div", { class: "row-actions" }, [editBtn, delBtn]),
         ])
@@ -1159,6 +1168,88 @@
     }
   }
 
+  function renderTraces(traces) {
+    const list = $("traces-list");
+    list.replaceChildren();
+    if (!traces.length) {
+      list.appendChild(
+        el("p", {
+          class: "empty-state",
+          text: "No agent tool traces recorded yet. Send a message in Telegram or Web to inspect each ping-pong round.",
+        })
+      );
+      return;
+    }
+
+    for (const t of traces) {
+      const source = t.session_id === "web" ? "Web" : t.session_id ? `Telegram (${t.session_id})` : "CLI";
+      const toolCount = (t.steps || []).length;
+      const dur = t.duration_ms != null ? `${(t.duration_ms / 1000).toFixed(2)}s` : "";
+      const summary = el("summary", { class: "trace-summary" }, [
+        el("div", {}, [
+          el("div", { class: "list-title", text: t.user_message.length > 110 ? `${t.user_message.slice(0, 110)}…` : t.user_message }),
+          el("div", {
+            class: "list-sub",
+            text: `${source} · ${t.created_at.replace("T", " ").slice(0, 19)} UTC · ${t.model_used || "unknown"} · ${dur}`,
+          }),
+        ]),
+        el("div", { class: "row-actions" }, [
+          el("span", { class: "pill pill-accent", text: `${t.rounds} round${t.rounds === 1 ? "" : "s"}` }),
+          el("span", { class: toolCount ? "pill pill-green" : "pill", text: `${toolCount} tool${toolCount === 1 ? "" : "s"}` }),
+          t.error ? el("span", { class: "pill pill-rose", text: "Error" }) : null,
+        ]),
+      ]);
+
+      const bodyChildren = [];
+      for (const s of t.steps || []) {
+        bodyChildren.push(
+          el("div", { class: "trace-step" }, [
+            el("div", { style: "display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;" }, [
+              el("strong", { text: `Round ${s.round}: ${s.tool}(${JSON.stringify(s.args || {})})` }),
+              el("span", { class: "list-sub", text: `LLM ${s.llm_ms ?? "?"}ms · tool ${s.tool_ms ?? "?"}ms` }),
+            ]),
+            el("pre", { class: "trace-pre", text: s.result || "" }),
+          ])
+        );
+      }
+      if (!toolCount) {
+        bodyChildren.push(el("div", { class: "list-sub", text: "No tools called — answered directly from baseline context." }));
+      }
+      if (t.receipts && t.receipts.length) {
+        bodyChildren.push(
+          el("div", { class: "trace-step" }, [
+            el("strong", { text: "Side effects" }),
+            el("div", { class: "history-text", text: t.receipts.join("\n") }),
+          ])
+        );
+      }
+      bodyChildren.push(
+        el("div", { class: "trace-step" }, [
+          el("strong", { text: t.error ? "Error" : "Final Reply" }),
+          el("div", { class: "history-text", text: t.error || t.final_reply || "" }),
+        ])
+      );
+
+      list.appendChild(
+        el("details", { class: "trace-card" }, [
+          summary,
+          el("div", { class: "trace-body" }, bodyChildren),
+        ])
+      );
+    }
+  }
+
+  async function loadTraces() {
+    try {
+      const res = await fetch("/api/traces?limit=25");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = await res.json();
+      renderTraces(payload.traces || []);
+    } catch (err) {
+      showToast(`Failed to load agent traces: ${err.message}`, "err");
+    }
+  }
+
   function setMemoryTab(tab) {
     activeMemoryTab = tab;
     for (const b of $("memory-tabs").querySelectorAll(".seg-btn")) {
@@ -1168,8 +1259,13 @@
     }
     $("memory-facts-view").classList.toggle("hidden", tab !== "facts");
     $("memory-history-view").classList.toggle("hidden", tab !== "history");
+    $("memory-traces-view").classList.toggle("hidden", tab !== "traces");
     $("btn-clear-all-history").classList.toggle("hidden", tab !== "history");
+    $("btn-refresh-traces").classList.toggle("hidden", tab !== "traces");
+    if (tab === "traces") loadTraces();
   }
+
+  $("btn-refresh-traces").addEventListener("click", loadTraces);
 
   $("memory-tabs").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-memtab]");

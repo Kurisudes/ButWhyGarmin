@@ -140,6 +140,10 @@ def test_memories_crud_and_clear_history(db_path):
         with urllib.request.urlopen(f"{base_url}/api/memories") as resp:
             after = json.loads(resp.read().decode("utf-8"))
         assert after["memories"] == []
+
+        with urllib.request.urlopen(f"{base_url}/api/traces") as resp:
+            traces = json.loads(resp.read().decode("utf-8"))
+        assert traces == {"traces": []}
     finally:
         server.shutdown()
         server.server_close()

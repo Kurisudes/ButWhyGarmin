@@ -27,9 +27,11 @@ Garmin Connect API (unofficial python-garminconnect)
 | `src/butwhygarmin/db_setup.py` | SQLite schema, idempotent column migrations, `get_connection()` | Single source of truth for schema & connection config (`Row` factory, commit/rollback). |
 | `src/butwhygarmin/secrets_store.py` | Secret resolution (`env` → OS Keychain via `keyring`) & setup CLI | Never prints secret values; supports passwordless Garmin login via `garmin-login`. |
 | `src/butwhygarmin/garmin_sync.py` | Garmin Connect auth, device capability sync, delta activity sync, daily wellness/intraday extraction | Defensive parsing (`_safe_fetch` + `NULL` on parse failure). |
-| `src/butwhygarmin/memory_store.py` | Long-term `athlete_memory` + bounded rolling `chat_history` | Keeps follow-up context and athlete goals/injuries/preferences local in SQLite. |
+| `src/butwhygarmin/memory_store.py` | Long-term `athlete_memory` (categories, auto/manual, expiry) + rolling `chat_history` | Keeps follow-up context and athlete goals/injuries/preferences local in SQLite. |
+| `src/butwhygarmin/tools.py` | Shared pure-Python domain tool layer (`ToolSession`) | Single source of truth for all read/write tools used by both Gemini and MCP. |
+| `src/butwhygarmin/mcp_server.py` | Optional FastMCP server (`butwhygarmin-mcp`) | Exposes `tools.py` over stdio or Streamable HTTP to external MCP clients. |
 | `src/butwhygarmin/proactive_coach.py` | Signal detection, quiet hours, cooldowns & proactive message generation | Deduplicated in `proactive_notifications`; powers background check-ins and `/proactive`. |
-| `src/butwhygarmin/llm_engine.py` | SQLite → concise plain-text prompts, memory injection, Gemini failover | `ask_llm()` is the single LLM gateway; swap backends here if desired. |
+| `src/butwhygarmin/llm_engine.py` | Agentic ping-pong tool loop (`run_agent_turn`), concise prompts & Gemini failover | `ask_llm()` / `_generate_with_failover()` are the single LLM gateway. |
 | `src/butwhygarmin/telegram_format.py` | Markdown → Telegram HTML (`ParseMode.HTML`) converter & safe chunker | Renders bold headings, `•` bullets, inline code, and `<pre>` blocks with balanced tags. |
 | `src/butwhygarmin/main.py` | Telegram command + plain-text DM handlers, allowlist, live sync progress | Offloads blocking sync/LLM I/O via `asyncio.to_thread`. |
 | `src/butwhygarmin/web_dashboard.py` & `web/` | Localhost-only (`127.0.0.1`) HTTP server + static zero-dependency UI | JSON API for dashboard metrics, Coach Memory CRUD, prompt-context inspector, sync, and Gemini queries. |
