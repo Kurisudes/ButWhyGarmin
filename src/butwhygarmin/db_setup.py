@@ -140,6 +140,45 @@ CREATE TABLE IF NOT EXISTS events (
     distance_km    REAL,
     is_race        INTEGER               -- 0/1
 );
+
+-- Long-term athlete profile / personal notes remembered across sessions
+-- (goals, injuries, schedule, preferred coaching style).
+CREATE TABLE IF NOT EXISTS athlete_memory (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    fact       TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- Rolling short-term conversation history per session (Telegram chat_id or "web")
+-- so follow-up questions work naturally.
+CREATE TABLE IF NOT EXISTS chat_history (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    role       TEXT NOT NULL,            -- 'user' or 'assistant'
+    content    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_history_session ON chat_history (session_id, id);
+
+-- Lightweight key/value metadata (e.g. last_sync_at UTC ISO timestamp,
+-- proactive mute/enabled settings).
+CREATE TABLE IF NOT EXISTS sync_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- Deduplication & anti-spam log for proactive coaching messages.
+CREATE TABLE IF NOT EXISTS proactive_notifications (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_key  TEXT NOT NULL UNIQUE,   -- e.g. 'post_run:12345', 'run_nudge:2026-12-05', 'hint:sleep_dip:2026-12-05'
+    category   TEXT NOT NULL,          -- e.g. 'post_workout', 'run_nudge', 'sleep_dip', 'steps_close'
+    sent_date  TEXT NOT NULL,          -- local YYYY-MM-DD
+    sent_at    TEXT NOT NULL,          -- UTC ISO timestamp
+    message    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_date ON proactive_notifications (sent_date, category);
 """
 
 # Columns added after the initial release. SQLite's ALTER TABLE has no

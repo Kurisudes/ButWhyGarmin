@@ -22,6 +22,10 @@
       </div>
 
       <div class="topbar-actions">
+        <button id="btn-memory" class="btn btn-ghost" type="button" title="Jump to Coach Memory &amp; Conversation History">
+          <span id="btn-memory-label">Coach Memory</span>
+        </button>
+
         <button id="btn-context" class="btn btn-ghost" type="button" title="Inspect the plain-text context sent to Gemini">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
@@ -109,8 +113,9 @@
         <div class="panel-header">
           <div>
             <h3>Gemini Coach</h3>
-            <p class="panel-sub">Grounded directly in your local SQLite metrics</p>
+            <p class="panel-sub">Remembers your notes &amp; follow-up questions</p>
           </div>
+          <button id="btn-clear-chat" class="btn btn-ghost" type="button" title="Clear conversation history (keeps saved Coach Memory)">New Chat</button>
         </div>
 
         <div class="coach-controls">
@@ -132,6 +137,39 @@
           <p class="empty-state">Click <strong>/dsw Explain Today</strong>, try <strong>/swap</strong>, or ask any question about your Garmin history.</p>
         </div>
       </article>
+    </section>
+
+    <!-- Coach Memory & Conversation History -->
+    <section id="memory-section" class="panel" aria-label="Coach Memory and Conversation History">
+      <div class="panel-header">
+        <div>
+          <h3>Coach Memory &amp; Recent Chat</h3>
+          <p class="panel-sub" id="memory-sub">Personal notes &amp; goals stored locally in garmin_data.db</p>
+        </div>
+        <div class="modal-actions">
+          <div class="segmented" role="tablist" aria-label="Memory view selector" id="memory-tabs">
+            <button type="button" role="tab" class="seg-btn active" data-memtab="facts" aria-selected="true">Saved Facts</button>
+            <button type="button" role="tab" class="seg-btn" data-memtab="history" aria-selected="false">Recent Chat</button>
+          </div>
+          <button id="btn-clear-all-history" class="btn btn-ghost hidden" type="button">Clear All Chat</button>
+        </div>
+      </div>
+
+      <div id="memory-facts-view">
+        <form id="form-memory" class="ask-form" style="margin-bottom: 12px;">
+          <input id="input-memory" type="text" placeholder="Add something the coach should know (e.g. Training for a sub-50 10K in May; left knee dislikes steep hills)" aria-label="Add a personal fact for the coach to remember" autocomplete="off">
+          <button class="btn btn-primary" type="submit">Remember</button>
+        </form>
+        <div id="memory-list" class="list-stack">
+          <p class="empty-state">No saved personal notes yet.</p>
+        </div>
+      </div>
+
+      <div id="memory-history-view" class="hidden">
+        <div id="history-list" class="list-stack">
+          <p class="empty-state">No recent conversation history in the last 24 hours.</p>
+        </div>
+      </div>
     </section>
 
     <!-- Activities Table -->
@@ -245,7 +283,7 @@
       </div>
       <div class="modal-actions">
         <div class="segmented" id="context-mode-tabs">
-          <button type="button" class="seg-btn active" data-mode="full">Full (/ask)</button>
+          <button type="button" class="seg-btn active" data-mode="full">Full (Chat)</button>
           <button type="button" class="seg-btn" data-mode="daily">Daily (/dsw)</button>
         </div>
         <button id="btn-copy-context" class="btn btn-secondary" type="button">Copy</button>

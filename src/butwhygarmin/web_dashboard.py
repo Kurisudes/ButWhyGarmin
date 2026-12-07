@@ -2,12 +2,12 @@
 web_dashboard.py
 
 Localhost-only web dashboard for ButWhyGarmin. Serves a static frontend from
-./web/ and exposes a small JSON API backed by garmin_data.db, garmin_sync,
-and llm_engine.
+src/butwhygarmin/web/ and exposes a small JSON API backed by garmin_data.db,
+garmin_sync, memory_store, and llm_engine.
 
 Run:
-    python web_dashboard.py                 # http://127.0.0.1:8765
-    python web_dashboard.py --port 8000     # custom port
+    python -m butwhygarmin.web_dashboard                 # http://127.0.0.1:8765
+    python -m butwhygarmin.web_dashboard --port 8000     # custom port
 """
 
 import argparse
@@ -26,18 +26,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import db_setup
-import garmin_sync
-import llm_engine
+from butwhygarmin import db_setup, garmin_sync, llm_engine, memory_store
 
 logger = logging.getLogger(__name__)
 
-PROJECT_DIR = Path(__file__).resolve().parent
-WEB_DIR = PROJECT_DIR / "web"
+PACKAGE_DIR = Path(__file__).resolve().parent
+WEB_DIR = PACKAGE_DIR / "web"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.getenv("DASHBOARD_PORT", "8765"))
 MAX_BODY_BYTES = 64 * 1024
+WEB_SESSION_ID = "web"
 
 _ALLOWED_STATIC_FILES = {
     "/": "index.html",
@@ -140,7 +139,7 @@ def get_dashboard_data(db_path: str = db_setup.DB_PATH, days: int = 30, activity
 
 
 def _is_allowed_local_origin(origin: str | None) -> bool:
-    """Reject cross-origin POST requests so untrusted sites cannot hit local endpoints."""
+    """Reject cross-origin write requests so untrusted sites cannot hit local endpoints."""
     if not origin:
         return True
     parsed = urlparse(origin)
@@ -226,6 +225,18 @@ def create_server(
                 self._send_json({"mode": mode, "context": text})
                 return
 
+            if path == "/api/memories":
+                items = memory_store.list_memories(db_path=db_path)
+                history = memory_store.list_recent_history_all(limit=24, db_path=db_path)
+                self._send_json(
+                    {
+                        "memories": items,
+                        "history": history,
+                        "history_turns": len(history) // 2,
+                    }
+                )
+                return
+
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
@@ -256,6 +267,28 @@ def create_server(
                 )
                 return
 
+            if path == "/api/memories":
+                try:
+                    body = self._read_json_body()
+                    fact = (body.get("fact") or "").strip()
+                    mem_id = memory_store.add_memory(fact, db_path=db_path)
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "id": mem_id, "fact": fact}, HTTPStatus.CREATED)
+                return
+
+            if path == "/api/history/clear":
+                try:
+                    body = self._read_json_body()
+                except (ValueError, json.JSONDecodeError):
+                    body = {}
+                scope = body.get("scope", "web")
+                target = None if scope == "all" else WEB_SESSION_ID
+                removed = memory_store.clear_history(target, db_path=db_path)
+                self._send_json({"ok": True, "removed_turns": removed // 2})
+                return
+
             if path == "/api/ask":
                 try:
                     body = self._read_json_body()
@@ -267,7 +300,9 @@ def create_server(
                 today = dt.date.today().isoformat()
                 try:
                     if action == "dsw":
-                        answer = llm_engine.explain_dsw(today, db_path=db_path)
+                        answer = llm_engine.explain_dsw(
+                            today, db_path=db_path, session_id=WEB_SESSION_ID
+                        )
                     elif action == "swap":
                         activity = (body.get("activity") or "").strip()
                         if not activity:
@@ -276,7 +311,9 @@ def create_server(
                                 HTTPStatus.BAD_REQUEST,
                             )
                             return
-                        answer = llm_engine.swap_workout(activity, today, db_path=db_path)
+                        answer = llm_engine.swap_workout(
+                            activity, today, db_path=db_path, session_id=WEB_SESSION_ID
+                        )
                     elif action == "ask":
                         question = (body.get("question") or "").strip()
                         if not question:
@@ -285,7 +322,9 @@ def create_server(
                                 HTTPStatus.BAD_REQUEST,
                             )
                             return
-                        answer = llm_engine.answer_question(question, db_path=db_path)
+                        answer = llm_engine.answer_question(
+                            question, db_path=db_path, session_id=WEB_SESSION_ID
+                        )
                     else:
                         self._send_json({"error": f"Unknown action: {action}"}, HTTPStatus.BAD_REQUEST)
                         return
@@ -298,6 +337,56 @@ def create_server(
                     return
 
                 self._send_json({"ok": True, "action": action, "answer": answer})
+                return
+
+            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            if not _is_allowed_local_origin(self.headers.get("Origin")):
+                self._send_json({"error": "Cross-origin requests are not allowed."}, HTTPStatus.FORBIDDEN)
+                return
+
+            path = urlparse(self.path).path
+            if path.startswith("/api/memories/"):
+                raw_id = path.removeprefix("/api/memories/").strip("/")
+                try:
+                    mem_id = int(raw_id)
+                except ValueError:
+                    self._send_json({"error": "Invalid memory ID."}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    body = self._read_json_body()
+                    fact = (body.get("fact") or "").strip()
+                    updated = memory_store.update_memory(mem_id, fact, db_path=db_path)
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                if not updated:
+                    self._send_json({"error": "Memory not found."}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "id": mem_id, "fact": fact})
+                return
+
+            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if not _is_allowed_local_origin(self.headers.get("Origin")):
+                self._send_json({"error": "Cross-origin requests are not allowed."}, HTTPStatus.FORBIDDEN)
+                return
+
+            path = urlparse(self.path).path
+            if path.startswith("/api/memories/"):
+                raw_id = path.removeprefix("/api/memories/").strip("/")
+                try:
+                    mem_id = int(raw_id)
+                except ValueError:
+                    self._send_json({"error": "Invalid memory ID."}, HTTPStatus.BAD_REQUEST)
+                    return
+                deleted = memory_store.delete_memory(mem_id, db_path=db_path)
+                if not deleted:
+                    self._send_json({"error": "Memory not found."}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "id": mem_id})
                 return
 
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)

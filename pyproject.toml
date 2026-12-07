@@ -1,6 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "butwhygarmin"
+version = "0.2.0"
+description = "Self-hosted Garmin Connect coaching Telegram bot and local dashboard powered by Gemini."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "python-telegram-bot>=20.7",
+    "garminconnect>=0.3.21",
+    "google-genai>=1.0.0",
+    "python-dotenv>=1.0.1",
+    "keyring>=25.0",
+]
+
+[project.scripts]
+butwhygarmin = "butwhygarmin.main:main"
+butwhygarmin-web = "butwhygarmin.web_dashboard:main"
+butwhygarmin-secrets = "butwhygarmin.secrets_store:main"
+butwhygarmin-sync = "butwhygarmin.garmin_sync:cli_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+butwhygarmin = ["web/*"]
+
 [tool.ruff]
 line-length = 110
 target-version = "py312"
+src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
@@ -8,12 +39,13 @@ select = ["E", "F", "I", "B", "UP"]
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["db_setup", "garmin_sync", "llm_engine", "secrets_store", "web_dashboard"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
+known-first-party = ["butwhygarmin"]
 
 [tool.ruff.lint.per-file-ignores]
 # Entrypoints must call load_dotenv() before importing modules that read env vars at import time.
-"main.py" = ["E402"]
-"web_dashboard.py" = ["E402"]
+"src/butwhygarmin/main.py" = ["E402"]
+"src/butwhygarmin/web_dashboard.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -954,6 +954,7 @@
       const payload = await res.json();
       if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
       renderMarkdown(out, payload.answer);
+      loadMemories();
     } catch (err) {
       out.replaceChildren(el("p", { class: "empty-state", text: `Error: ${err.message}` }));
     }
@@ -1033,5 +1034,204 @@
     }
   });
 
+  // ---------- Coach Memory (Add / Inline Edit / Delete) & Recent Chat ----------
+  let activeMemoryTab = "facts";
+  let editingMemoryId = null;
+  let lastMemoryPayload = { memories: [], history: [] };
+
+  function renderMemoryList(items) {
+    const list = $("memory-list");
+    list.replaceChildren();
+    if (!items.length) {
+      list.appendChild(
+        el("p", {
+          class: "empty-state",
+          text: "No saved personal notes yet. Add a goal, injury, or preference above (or use /remember in Telegram).",
+        })
+      );
+      return;
+    }
+
+    for (const item of items) {
+      if (editingMemoryId === item.id) {
+        const input = el("input", { type: "text", value: item.fact, "aria-label": "Edit memory fact" });
+        const saveBtn = el("button", { class: "btn btn-primary", type: "submit", text: "Save" });
+        const cancelBtn = el("button", { class: "btn btn-ghost", type: "button", text: "Cancel" });
+        cancelBtn.addEventListener("click", () => {
+          editingMemoryId = null;
+          renderMemoryList(lastMemoryPayload.memories);
+        });
+        const form = el("form", { class: "edit-row-form" }, [input, saveBtn, cancelBtn]);
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const updated = input.value.trim();
+          if (!updated) return;
+          try {
+            const res = await fetch(`/api/memories/${item.id}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ fact: updated }),
+            });
+            if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+            editingMemoryId = null;
+            showToast(`Updated memory #${item.id}.`, "ok");
+            await loadMemories();
+          } catch (err) {
+            showToast(`Could not update memory: ${err.message}`, "err");
+          }
+        });
+        list.appendChild(el("div", { class: "list-row" }, [form]));
+        requestAnimationFrame(() => input.focus());
+        continue;
+      }
+
+      const editBtn = el("button", { class: "btn btn-secondary", type: "button", text: "Edit" });
+      editBtn.addEventListener("click", () => {
+        editingMemoryId = item.id;
+        renderMemoryList(lastMemoryPayload.memories);
+      });
+
+      const delBtn = el("button", { class: "btn btn-ghost", type: "button", text: "Remove" });
+      delBtn.addEventListener("click", async () => {
+        try {
+          const res = await fetch(`/api/memories/${item.id}`, { method: "DELETE" });
+          if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+          showToast(`Removed memory #${item.id}.`, "ok");
+          await loadMemories();
+        } catch (err) {
+          showToast(`Could not delete memory: ${err.message}`, "err");
+        }
+      });
+
+      list.appendChild(
+        el("div", { class: "list-row" }, [
+          el("div", {}, [
+            el("div", { class: "list-title", text: item.fact }),
+            el("div", { class: "list-sub", text: `#${item.id} · saved ${item.created_at.slice(0, 10)}` }),
+          ]),
+          el("div", { class: "row-actions" }, [editBtn, delBtn]),
+        ])
+      );
+    }
+  }
+
+  function renderHistoryList(history) {
+    const list = $("history-list");
+    list.replaceChildren();
+    if (!history.length) {
+      list.appendChild(
+        el("p", { class: "empty-state", text: "No recent conversation turns in the last 24 hours." })
+      );
+      return;
+    }
+
+    for (const msg of history) {
+      const source = msg.session_id === "web" ? "Web" : `Telegram (${msg.session_id})`;
+      const roleLabel = msg.role === "user" ? "You" : "Coach";
+      const pillClass = msg.role === "user" ? "pill pill-accent" : "pill pill-green";
+      list.appendChild(
+        el("div", { class: "list-row", style: "align-items: flex-start;" }, [
+          el("div", { style: "width: 100%;" }, [
+            el("div", { style: "display: flex; align-items: center; gap: 8px; flex-wrap: wrap;" }, [
+              el("span", { class: pillClass, text: roleLabel }),
+              el("span", { class: "list-sub", text: `${source} · ${msg.created_at.replace("T", " ").slice(0, 19)} UTC` }),
+            ]),
+            el("div", { class: "history-text", text: msg.content }),
+          ]),
+        ])
+      );
+    }
+  }
+
+  async function loadMemories() {
+    try {
+      const res = await fetch("/api/memories");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      lastMemoryPayload = await res.json();
+      const memCount = (lastMemoryPayload.memories || []).length;
+      const histTurns = lastMemoryPayload.history_turns || 0;
+      $("btn-memory-label").textContent = memCount > 0 ? `Coach Memory (${memCount})` : "Coach Memory";
+      $("memory-sub").textContent = `${memCount} saved fact${memCount === 1 ? "" : "s"} · ${histTurns} recent chat turn${histTurns === 1 ? "" : "s"} (last 24h)`;
+      renderMemoryList(lastMemoryPayload.memories || []);
+      renderHistoryList(lastMemoryPayload.history || []);
+    } catch (err) {
+      showToast(`Failed to load Coach Memory: ${err.message}`, "err");
+    }
+  }
+
+  function setMemoryTab(tab) {
+    activeMemoryTab = tab;
+    for (const b of $("memory-tabs").querySelectorAll(".seg-btn")) {
+      const active = b.dataset.memtab === tab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    }
+    $("memory-facts-view").classList.toggle("hidden", tab !== "facts");
+    $("memory-history-view").classList.toggle("hidden", tab !== "history");
+    $("btn-clear-all-history").classList.toggle("hidden", tab !== "history");
+  }
+
+  $("memory-tabs").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-memtab]");
+    if (btn) setMemoryTab(btn.dataset.memtab);
+  });
+
+  $("btn-memory").addEventListener("click", () => {
+    $("memory-section").scrollIntoView({ behavior: "smooth", block: "start" });
+    loadMemories();
+  });
+
+  $("form-memory").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = $("input-memory");
+    const fact = input.value.trim();
+    if (!fact) return;
+    try {
+      const res = await fetch("/api/memories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fact }),
+      });
+      if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+      input.value = "";
+      showToast("Saved to Coach Memory.", "ok");
+      await loadMemories();
+    } catch (err) {
+      showToast(`Could not save memory: ${err.message}`, "err");
+    }
+  });
+
+  $("btn-clear-chat").addEventListener("click", async () => {
+    try {
+      await fetch("/api/history/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: "web" }),
+      });
+      $("coach-output").replaceChildren(
+        el("p", { class: "empty-state", text: "Started a fresh conversation (your saved Coach Memory is still active)." })
+      );
+      showToast("Web conversation history cleared.", "ok");
+      await loadMemories();
+    } catch (err) {
+      showToast(`Failed to clear chat: ${err.message}`, "err");
+    }
+  });
+
+  $("btn-clear-all-history").addEventListener("click", async () => {
+    try {
+      await fetch("/api/history/clear", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope: "all" }),
+      });
+      showToast("Cleared all recent chat history (Web & Telegram). Saved facts kept.", "ok");
+      await loadMemories();
+    } catch (err) {
+      showToast(`Failed to clear chat history: ${err.message}`, "err");
+    }
+  });
+
   loadDashboard();
+  loadMemories();
 })();

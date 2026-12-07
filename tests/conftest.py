@@ -3,10 +3,10 @@ from pathlib import Path
 
 import pytest
 
-# The project is a flat set of modules in the repo root.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# Ensure `src/` is importable even if the package wasn't installed editable.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-import db_setup  # noqa: E402
+from butwhygarmin import db_setup  # noqa: E402
 
 
 @pytest.fixture

@@ -1,12 +1,23 @@
 import sqlite3
 
-import db_setup
+from butwhygarmin import db_setup
 
 
 def test_init_db_creates_all_tables(db_path):
     with db_setup.get_connection(db_path) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"daily_metrics", "activities", "race_predictions", "personal_records", "events"} <= tables
+    assert {
+        "device_profile",
+        "daily_metrics",
+        "activities",
+        "race_predictions",
+        "personal_records",
+        "events",
+        "athlete_memory",
+        "chat_history",
+        "sync_meta",
+        "proactive_notifications",
+    } <= tables
 
 
 def test_init_db_is_idempotent(db_path):

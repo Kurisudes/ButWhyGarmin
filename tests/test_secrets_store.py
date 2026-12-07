@@ -1,8 +1,7 @@
 import pytest
 from keyring.errors import KeyringError, PasswordDeleteError
 
-import garmin_sync
-import secrets_store
+from butwhygarmin import garmin_sync, secrets_store
 
 
 class _FakeKeyring:

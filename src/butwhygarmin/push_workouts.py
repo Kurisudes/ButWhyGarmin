@@ -43,9 +43,9 @@ from garminconnect.workout import (
     create_strength_timed_step,
 )
 
-import secrets_store
+from butwhygarmin import secrets_store
 
-PROJECT = Path(__file__).resolve().parent
+PROJECT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT / ".env")
 OUT = PROJECT / "workouts_out"  # JSON copies of what was built (git-ignored)
 PREFIX = "Example"  # every workout is named "<PREFIX> <name>"; --remove deletes by this prefix

@@ -1,12 +1,12 @@
 """
 llm_engine.py
 
-LLM orchestration layer. Reads structured data (and device capabilities) out
-of SQLite, formats it into a plain-text prompt (never raw JSON), and sends it
-to Google Gemini for physiological interpretation.
+LLM orchestration layer. Reads structured Garmin data, device capabilities,
+long-term athlete memory, and short-term conversation history out of SQLite,
+formats a lean plain-text prompt, and sends it to Google Gemini.
 
 Uses the `google-genai` SDK with fast per-model failover across
-`GEMINI_FALLBACK_MODELS` on transient capacity/rate-limit spikes (503/504/429).
+`GEMINI_FALLBACK_MODELS` on transient capacity/rate-limit spikes or timeouts.
 """
 
 import datetime as dt
@@ -16,9 +16,9 @@ import os
 from google import genai
 from google.genai import errors, types
 
-import secrets_store
-from db_setup import DB_PATH, get_connection
-from garmin_sync import PR_TYPE_LABELS
+from butwhygarmin import memory_store, secrets_store
+from butwhygarmin.db_setup import DB_PATH, get_connection
+from butwhygarmin.garmin_sync import PR_TYPE_LABELS
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +41,15 @@ def _is_transient_transport_error(exc: Exception) -> bool:
     name = type(exc).__name__.lower()
     return any(tok in name for tok in ("timeout", "connecterror", "networkerror", "remoteprotocol"))
 
+
 SYSTEM_PROMPT = (
-    "You are an expert exercise physiologist. Use the provided metrics to "
-    "evaluate the training load. Do not hallucinate data. If data is "
-    "missing, state it."
+    "You are a direct, knowledgeable exercise physiologist and personal training coach. "
+    "Answer ONLY what the athlete asked — clearly and concisely, without filler or repetition. "
+    "Do NOT mention their watch model, list unsupported watch features, or repeat unrelated metrics "
+    "unless directly relevant to the question. "
+    "Stay strictly grounded in the provided Garmin data and athlete notes: never invent, estimate, "
+    "or hallucinate missing values. If data required to answer the question is missing, state "
+    "briefly and plainly what is missing."
 )
 
 _client = None
@@ -69,7 +74,7 @@ def _get_client() -> genai.Client:
         if not api_key:
             raise RuntimeError(
                 "GEMINI_API_KEY not found in OS Keychain or environment. "
-                "Run `python secrets_store.py setup` to configure it securely."
+                "Run `python -m butwhygarmin.secrets_store setup` to configure it securely."
             )
         # Fail fast per model (attempts=1) so ask_llm() can immediately fail
         # over to the next model in _model_chain() instead of blocking ~45s
@@ -150,10 +155,10 @@ def _format_hrv_summary(row) -> str:
         parts.append(f"overnight avg {row['hrv_last_night_avg']} ms")
     if row["hrv_weekly_avg"] is not None:
         parts.append(f"7d avg {row['hrv_weekly_avg']} ms")
-    if row["hrv_status"]:
+    if row["hrv_status"] and row["hrv_status"] != "NONE":
         parts.append(f"status {row['hrv_status']}")
-    if row["hrv_feedback"]:
-        parts.append(f"({row['hrv_feedback'].replace('_', ' ').title()})")
+    elif row["hrv_feedback"] and "ONBOARDING" in row["hrv_feedback"].upper():
+        parts.append("baseline still building")
     return ", ".join(parts) if parts else "Not available"
 
 
@@ -294,37 +299,15 @@ def get_upcoming_races(db_path: str = DB_PATH, as_of: str = None):
         ).fetchall()
 
 
-def _device_context_lines(device: dict | None) -> list[str]:
-    if not device:
-        return []
-    name = device.get("display_name") or "Garmin Device"
-    unsupported = []
-    if not device_supports(device, "training_readiness_capable"):
-        unsupported.append("Training Readiness")
-    if not device_supports(device, "acute_load_capable"):
-        unsupported.append("Acute Load")
-    if not device_supports(device, "training_status_capable"):
-        unsupported.append("Training Status")
-    if unsupported:
-        return [
-            f"Watch Model: {name} (does not natively compute {', '.join(unsupported)}; "
-            "assess readiness from Sleep, HRV, RHR, Body Battery, Stress, VO2 Max, and recent activities)"
-        ]
-    return [f"Watch Model: {name}"]
-
-
 def build_daily_context(date_str: str, db_path: str = DB_PATH) -> str:
     """
     Query the most recent daily_metrics row available on or before
-    date_str (see resolve_metrics_date) plus device profile and recent
-    activity history, and format it into a structured text block for Gemini.
+    date_str (see resolve_metrics_date), saved athlete notes, and recent
+    activity history, formatting them into a structured text block for Gemini.
     """
     effective_date = resolve_metrics_date(date_str, db_path)
     if effective_date is None:
-        return (
-            "No daily metrics have ever been synced. Data is missing -- "
-            "run /dataupdate first."
-        )
+        return "No daily metrics have been synced yet. Data is missing."
 
     device = get_device_profile(db_path)
     metrics = get_metrics_row(effective_date, db_path)
@@ -344,14 +327,21 @@ def build_daily_context(date_str: str, db_path: str = DB_PATH) -> str:
         else f" (most recent available -- {date_str} hasn't synced yet)"
     )
 
-    lines = [
-        *_device_context_lines(device),
-        f"Date: {metrics['date']}{date_note}",
-        f"Heart Rate: {_format_hr_range(metrics)}",
-        f"Resting Heart Rate: {_fmt(metrics['rhr'], ' bpm')}",
-        f"HRV: {_format_hrv_summary(metrics)}",
-        f"Sleep Score: {_fmt(metrics['sleep_score'])}",
-    ]
+    lines: list[str] = []
+    memory_block = memory_store.format_memories_for_prompt(db_path)
+    if memory_block:
+        lines.append(memory_block)
+        lines.append("")
+
+    lines.extend(
+        [
+            f"Date: {metrics['date']}{date_note}",
+            f"Heart Rate: {_format_hr_range(metrics)}",
+            f"Resting Heart Rate: {_fmt(metrics['rhr'], ' bpm')}",
+            f"HRV: {_format_hrv_summary(metrics)}",
+            f"Sleep Score: {_fmt(metrics['sleep_score'])}",
+        ]
+    )
     if metrics["sleep_duration_mins"] is not None:
         lines.append(f"Sleep Details: {_format_sleep_summary(metrics)}")
 
@@ -418,7 +408,7 @@ def build_full_context(db_path: str = DB_PATH, days: int = 30, activity_limit: i
         event_rows = conn.execute("SELECT * FROM events ORDER BY date ASC").fetchall()
 
     if not metrics_rows and not activity_rows:
-        return "No data has been synced yet. Data is missing -- run /dataupdate first."
+        return "No data has been synced yet. Data is missing."
 
     show_readiness = device_supports(device, "training_readiness_capable") or any(
         m["training_readiness"] is not None for m in metrics_rows
@@ -427,10 +417,14 @@ def build_full_context(db_path: str = DB_PATH, days: int = 30, activity_limit: i
         m["acute_load"] is not None for m in metrics_rows
     )
 
-    lines = [
-        *_device_context_lines(device),
-        f"Daily wellness metrics, last {len(metrics_rows)} days (most recent first):",
-    ]
+    lines: list[str] = [f"Today's date: {dt.date.today().isoformat()}"]
+    memory_block = memory_store.format_memories_for_prompt(db_path)
+    if memory_block:
+        lines.append("")
+        lines.append(memory_block)
+
+    lines.append("")
+    lines.append(f"Daily wellness metrics, last {len(metrics_rows)} days (most recent first):")
     for m in metrics_rows:
         parts = [f"HR: {_format_hr_range(m)}"]
         parts.append(f"HRV: {_format_hrv_summary(m)}")
@@ -508,16 +502,50 @@ def build_full_context(db_path: str = DB_PATH, days: int = 30, activity_limit: i
     return "\n".join(lines)
 
 
-def answer_question(question: str, db_path: str = DB_PATH) -> str:
-    """Answer an open-ended question grounded in everything the bot has stored."""
+def _with_session_history(prompt: str, session_id: str | None, db_path: str) -> str:
+    if not session_id:
+        return prompt
+    history_block = memory_store.format_history_for_prompt(session_id, db_path=db_path)
+    if not history_block:
+        return prompt
+    return f"{prompt}\n\n{history_block}"
+
+
+def _is_error_reply(text: str) -> bool:
+    return text.startswith("Sorry, the coaching model") or text.startswith("The coaching model is")
+
+
+def _ask_and_remember(
+    prompt: str,
+    user_turn_label: str,
+    session_id: str | None = None,
+    db_path: str = DB_PATH,
+) -> str:
+    reply = ask_llm(prompt)
+    if session_id and reply and not _is_error_reply(reply):
+        try:
+            memory_store.record_turn(session_id, user_turn_label, reply, db_path=db_path)
+        except Exception:
+            logger.exception("Failed to persist chat history turn for session=%s", session_id)
+    return reply
+
+
+def answer_question(
+    question: str,
+    db_path: str = DB_PATH,
+    session_id: str | None = None,
+) -> str:
+    """Answer an open-ended question grounded in synced data, athlete memory, and recent chat."""
     context = build_full_context(db_path)
+    prompt = _with_session_history(context, session_id, db_path)
     prompt = (
-        f"{context}\n\n"
+        f"{prompt}\n\n"
         f"The athlete asks: {question}\n\n"
-        "Answer using only the data above. If something needed to answer "
-        "isn't present in the data, say so explicitly rather than guessing."
+        "Answer only what was asked, concisely, using the data above. "
+        "Do not repeat boilerplate or mention their watch model unless relevant. "
+        "If data needed to answer is missing, say so briefly instead of guessing."
     )
-    return ask_llm(prompt)
+    return _ask_and_remember(prompt, question, session_id=session_id, db_path=db_path)
 
 
 def ask_llm(user_prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
@@ -525,8 +553,7 @@ def ask_llm(user_prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
     Send a structured prompt to Gemini and return its plain-text reply.
 
     Automatically fails over across `_model_chain()` on transient server/quota
-    errors (503/504/500/429) or retired model IDs (404), avoiding long stalls
-    when a single Flash tier experiences a demand spike.
+    errors (503/504/500/429), retired model IDs (404), or read/network timeouts.
     """
     client = _get_client()
     models = _model_chain()
@@ -591,41 +618,56 @@ def ask_llm(user_prompt: str, system_prompt: str = SYSTEM_PROMPT) -> str:
     return "Sorry, the coaching model timed out -- try again shortly."
 
 
-def explain_dsw(date_str: str, db_path: str = DB_PATH) -> str:
+def explain_dsw(
+    date_str: str,
+    db_path: str = DB_PATH,
+    session_id: str | None = None,
+) -> str:
     """
     Ask Gemini to explain today's physiological readiness and workout guidance.
     Adapts automatically depending on whether the athlete's watch provides
     Garmin Training Readiness or not.
     """
     device = get_device_profile(db_path)
-    context = build_daily_context(date_str, db_path)
+    context = _with_session_history(build_daily_context(date_str, db_path), session_id, db_path)
     if device_supports(device, "training_readiness_capable"):
         guidance = (
-            "Explain the physiological reasoning behind today's Daily Suggested "
-            "Workout. Note: the exact DSW text isn't available here -- reason "
-            "from the 'Garmin Readiness Feedback' line and the other metrics "
-            "above, which is the underlying signal Garmin's suggestion is based on."
+            "Briefly explain the physiological reasoning behind today's readiness and "
+            "what training intensity fits best, reasoning from the 'Garmin Readiness Feedback' "
+            "and metrics above."
         )
     else:
         guidance = (
-            "Evaluate the athlete's physiological readiness for training today and "
-            "explain what kind of workout intensity (recovery, easy aerobic, "
-            "moderate, or quality/threshold) fits best. Note: this watch does not "
-            "compute Garmin's Training Readiness score, so synthesize readiness "
-            "directly from sleep (score, duration, stages), overnight HRV, RHR, "
-            "Body Battery, stress, and the recent activities above."
+            "Briefly evaluate today's physiological readiness and recommend the best training "
+            "intensity (recovery, easy aerobic, moderate, or quality/threshold) from sleep, "
+            "overnight HRV, RHR, Body Battery, stress, and recent activities above. "
+            "Do not lecture about missing watch features."
         )
-    return ask_llm(f"{context}\n\n{guidance}")
+    return _ask_and_remember(
+        f"{context}\n\n{guidance}",
+        f"/dsw ({date_str})",
+        session_id=session_id,
+        db_path=db_path,
+    )
 
 
-def swap_workout(requested_activity: str, date_str: str, db_path: str = DB_PATH) -> str:
+def swap_workout(
+    requested_activity: str,
+    date_str: str,
+    db_path: str = DB_PATH,
+    session_id: str | None = None,
+) -> str:
     """Ask Gemini for an equivalent workout in a different activity/discipline."""
-    context = build_daily_context(date_str, db_path)
+    context = _with_session_history(build_daily_context(date_str, db_path), session_id, db_path)
     prompt = (
         f"{context}\n\n"
-        f"The athlete wants to substitute today's plan with: {requested_activity}. "
-        "Using the recovery and training data above, calculate an equivalent workout for "
-        f"'{requested_activity}' that matches the appropriate training stimulus "
-        "(duration, intensity, heart-rate guidance, and target training effect)."
+        f"The athlete wants to substitute today's session with: {requested_activity}. "
+        "Using the recovery and training data above, propose a concise equivalent workout for "
+        f"'{requested_activity}' (duration, intensity, heart-rate guidance, and target training effect)."
     )
-    return ask_llm(prompt)
+    return _ask_and_remember(
+        prompt,
+        f"/swap {requested_activity}",
+        session_id=session_id,
+        db_path=db_path,
+    )

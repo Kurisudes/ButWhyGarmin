@@ -3,8 +3,7 @@ import threading
 import urllib.error
 import urllib.request
 
-import db_setup
-import web_dashboard
+from butwhygarmin import db_setup, web_dashboard
 
 
 def _start_test_server(db_path):
@@ -96,6 +95,51 @@ def test_post_ask_validates_missing_question(db_path):
             raise AssertionError("Expected HTTP 400 for empty question")
         except urllib.error.HTTPError as exc:
             assert exc.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_memories_crud_and_clear_history(db_path):
+    server, base_url = _start_test_server(db_path)
+    try:
+        req = urllib.request.Request(
+            f"{base_url}/api/memories",
+            data=json.dumps({"fact": "Prefer morning runs"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 201
+            created = json.loads(resp.read().decode("utf-8"))
+        mem_id = created["id"]
+
+        with urllib.request.urlopen(f"{base_url}/api/memories") as resp:
+            listing = json.loads(resp.read().decode("utf-8"))
+        assert len(listing["memories"]) == 1
+        assert listing["memories"][0]["fact"] == "Prefer morning runs"
+        assert "history" in listing
+
+        put_req = urllib.request.Request(
+            f"{base_url}/api/memories/{mem_id}",
+            data=json.dumps({"fact": "Prefer evening runs"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(put_req) as resp:
+            assert resp.status == 200
+
+        with urllib.request.urlopen(f"{base_url}/api/memories") as resp:
+            updated = json.loads(resp.read().decode("utf-8"))
+        assert updated["memories"][0]["fact"] == "Prefer evening runs"
+
+        del_req = urllib.request.Request(f"{base_url}/api/memories/{mem_id}", method="DELETE")
+        with urllib.request.urlopen(del_req) as resp:
+            assert resp.status == 200
+
+        with urllib.request.urlopen(f"{base_url}/api/memories") as resp:
+            after = json.loads(resp.read().decode("utf-8"))
+        assert after["memories"] == []
     finally:
         server.shutdown()
         server.server_close()

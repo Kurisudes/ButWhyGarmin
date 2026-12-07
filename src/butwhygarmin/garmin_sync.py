@@ -38,8 +38,8 @@ except ImportError:  # pragma: no cover - defensive import for older/newer versi
         GarminConnectTooManyRequestsError
     ) = Exception
 
-import secrets_store
-from db_setup import DB_PATH, get_connection, init_db
+from butwhygarmin import secrets_store
+from butwhygarmin.db_setup import DB_PATH, get_connection, init_db
 
 logger = logging.getLogger(__name__)
 
@@ -1050,6 +1050,51 @@ def _has_real_metrics(db_path: str, date_str: str) -> bool:
     return True
 
 
+def get_last_sync_at(db_path: str = DB_PATH) -> dt.datetime | None:
+    """Return the UTC datetime of the last completed full sync, or None."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT value FROM sync_meta WHERE key = 'last_sync_at'"
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(row["value"])
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)
+    except ValueError:
+        return None
+
+
+def _record_last_sync_at(db_path: str = DB_PATH) -> str:
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO sync_meta (key, value) VALUES ('last_sync_at', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (now,),
+        )
+    return now
+
+
+def is_sync_stale(db_path: str = DB_PATH, max_age_mins: int = 60) -> bool:
+    """
+    True if the local DB has never completed a sync, was last synced on an
+    earlier calendar day, or was last synced at least `max_age_mins` ago.
+    Setting `max_age_mins <= 0` disables automatic staleness checks.
+    """
+    if max_age_mins <= 0:
+        return False
+    last_sync = get_last_sync_at(db_path)
+    if last_sync is None:
+        return True
+    now_utc = dt.datetime.now(dt.UTC)
+    if last_sync.astimezone().date() < dt.date.today():
+        return True
+    return (now_utc - last_sync) >= dt.timedelta(minutes=max_age_mins)
+
+
 def run_full_sync(db_path: str = DB_PATH, progress_callback=None) -> dict:
     """
     Log in once, detect watch capabilities, sync new activities, refresh
@@ -1115,6 +1160,8 @@ def run_full_sync(db_path: str = DB_PATH, progress_callback=None) -> dict:
     notify("Checking calendar for upcoming events...")
     num_events = sync_events(client, db_path)
 
+    _record_last_sync_at(db_path)
+
     return {
         "device": device["display_name"] if device else None,
         "new_activities": new_activities,
@@ -1125,10 +1172,14 @@ def run_full_sync(db_path: str = DB_PATH, progress_callback=None) -> dict:
     }
 
 
-if __name__ == "__main__":
+def cli_main() -> None:
     from dotenv import load_dotenv
 
     load_dotenv()
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
     result = run_full_sync()
     print(result)
+
+
+if __name__ == "__main__":
+    cli_main()

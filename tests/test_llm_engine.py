@@ -2,8 +2,7 @@ from types import SimpleNamespace
 
 from google.genai import errors
 
-import db_setup
-import llm_engine
+from butwhygarmin import db_setup, llm_engine, memory_store
 
 
 def _insert_metrics(db_path, date, **values):
@@ -48,7 +47,7 @@ def test_daily_context_marks_missing_data(db_path):
 
 
 def test_daily_context_on_empty_db(db_path):
-    assert "run /dataupdate" in llm_engine.build_daily_context("2026-03-02", db_path)
+    assert "Data is missing" in llm_engine.build_daily_context("2026-03-02", db_path)
 
 
 def test_upcoming_races_only_returns_future_races(db_path):
@@ -181,13 +180,13 @@ def test_daily_context_adapts_to_watch_capabilities(db_path):
         )
 
     context_165 = llm_engine.build_daily_context("2026-03-01", db_path)
-    assert "Watch Model: Forerunner 165" in context_165
     assert "Training Readiness:" not in context_165
     assert "Acute Training Load:" not in context_165
     assert "max 145 bpm at 14:15" in context_165
     assert "max 88 at 16:40" in context_165
     assert "6h 27m" in context_165
     assert "overnight avg 50 ms" in context_165
+    assert "Forerunner 165" not in context_165
 
     with db_setup.get_connection(db_path) as conn:
         conn.execute(
@@ -199,6 +198,28 @@ def test_daily_context_adapts_to_watch_capabilities(db_path):
         )
 
     context_965 = llm_engine.build_daily_context("2026-03-01", db_path)
-    assert "Watch Model: Forerunner 965" in context_965
     assert "Training Readiness:" in context_965
     assert "Acute Training Load:" in context_965
+
+
+def test_answer_question_uses_memory_and_records_history(db_path, monkeypatch):
+    _insert_metrics(db_path, "2026-03-01", rhr=50, sleep_score=85)
+    memory_store.add_memory("Training for a sub-50 10K in May", db_path=db_path)
+
+    captured_prompts = []
+
+    def _fake_ask_llm(prompt, system_prompt=llm_engine.SYSTEM_PROMPT):
+        captured_prompts.append(prompt)
+        return f"Reply #{len(captured_prompts)}"
+
+    monkeypatch.setattr(llm_engine, "ask_llm", _fake_ask_llm)
+
+    first = llm_engine.answer_question("How was my sleep?", db_path=db_path, session_id="chat-1")
+    second = llm_engine.answer_question("What about my goal?", db_path=db_path, session_id="chat-1")
+
+    assert first == "Reply #1"
+    assert second == "Reply #2"
+    assert "Today's date:" in captured_prompts[0]
+    assert "Training for a sub-50 10K in May" in captured_prompts[0]
+    assert "Athlete: How was my sleep?" in captured_prompts[1]
+    assert "Coach: Reply #1" in captured_prompts[1]

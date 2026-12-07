@@ -746,6 +746,33 @@ input:focus, select:focus {
   white-space: nowrap;
 }
 
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.edit-row-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.edit-row-form input {
+  flex: 1;
+  min-width: 0;
+}
+
+.history-text {
+  font-size: 0.85rem;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin-top: 4px;
+}
+
 .empty-state, .empty-cell {
   color: var(--text-muted);
   font-size: 0.87rem;

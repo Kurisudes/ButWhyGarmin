@@ -1,4 +1,4 @@
-import garmin_sync
+from butwhygarmin import garmin_sync
 
 
 def test_none_if_negative():
@@ -221,3 +221,13 @@ def test_extract_sleep_and_hrv_fields():
         "hrv_weekly_avg": 49,
         "hrv_feedback": "ONBOARDING_1",
     }
+
+
+def test_sync_staleness_tracking(db_path):
+    assert garmin_sync.get_last_sync_at(db_path) is None
+    assert garmin_sync.is_sync_stale(db_path, max_age_mins=60) is True
+    assert garmin_sync.is_sync_stale(db_path, max_age_mins=0) is False
+
+    garmin_sync._record_last_sync_at(db_path)
+    assert garmin_sync.get_last_sync_at(db_path) is not None
+    assert garmin_sync.is_sync_stale(db_path, max_age_mins=60) is False

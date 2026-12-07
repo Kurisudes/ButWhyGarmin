@@ -42,14 +42,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 from garminconnect import Garmin
 
-import secrets_store
+from butwhygarmin import secrets_store
 
 try:
     from garminconnect import GarminConnectTooManyRequestsError
 except ImportError:  # pragma: no cover
     GarminConnectTooManyRequestsError = ()
 
-PROJECT = Path(__file__).resolve().parent
+PROJECT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT / ".env")
 OUT = PROJECT / "garmin_export"
 TOKEN_STORE = os.path.expanduser(os.getenv("GARMIN_TOKEN_STORE", "~/.garminconnect"))
