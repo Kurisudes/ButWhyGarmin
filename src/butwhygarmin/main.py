@@ -21,10 +21,17 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 from butwhygarmin import (
     db_setup,
@@ -32,6 +39,7 @@ from butwhygarmin import (
     llm_engine,
     memory_store,
     proactive_coach,
+    reminder_store,
     secrets_store,
     telegram_format,
     web_dashboard,
@@ -313,9 +321,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• Just send any message to ask about your data or follow up\n"
         "• /dsw — Explain today's readiness &amp; workout guidance\n"
         "• /swap &lt;activity&gt; — Equivalent session in another sport (e.g. <code>/swap HIIT</code>)\n\n"
-        "<b>Coach Memory &amp; Proactive</b>\n"
-        "• /remember &lt;fact&gt; — Save a goal, injury, or preference (e.g. <code>/remember Training for a sub-50 10K</code>)\n"
-        "• /memory — List what the coach remembers about you\n"
+        "<b>Coach Memory, Reminders &amp; Proactive</b>\n"
+        "• /reminders — List active upcoming &amp; recurring reminders\n"
+        "• /remember &lt;fact&gt; — Save a goal, injury, or preference (auto-saved from chat too!)\n"
+        "• /memory — List what the assistant remembers about you\n"
         "• /forget &lt;id|all&gt; — Delete a saved memory\n"
         "• /clear — Start a fresh conversation (keeps saved /memory facts)\n"
         "• /proactive — Status &amp; controls for proactive nudges (<code>on</code>, <code>off</code>, <code>mute 24h</code>, <code>check</code>)",
@@ -582,6 +591,162 @@ async def _proactive_loop(app: Application) -> None:
         await asyncio.sleep(interval_secs)
 
 
+def _reminder_keyboard(reminder_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Done", callback_data=f"rem:done:{reminder_id}"),
+                InlineKeyboardButton("⏰ +1d", callback_data=f"rem:snooze:{reminder_id}:1d"),
+                InlineKeyboardButton("⏰ +1w", callback_data=f"rem:snooze:{reminder_id}:7d"),
+            ]
+        ]
+    )
+
+
+def _format_reminder_alert_html(event: dict) -> str:
+    rem = event["reminder"]
+    kind = event["kind"]
+    days_left = event["days_left"]
+    if kind == "advance":
+        prefix = f"⏳ <b>Upcoming Reminder ({days_left} day{'s' if days_left != 1 else ''} left)</b>"
+    elif kind == "snooze":
+        prefix = "⏰ <b>Snoozed Reminder</b>"
+    else:
+        prefix = "⏰ <b>Reminder Due</b>"
+
+    lines = [prefix, f"• <b>{html.escape(rem['title'])}</b>", f"• Due: <code>{html.escape(rem['due_at'])}</code>"]
+    if rem.get("recurrence"):
+        lines.append(f"• Repeats: {html.escape(rem['recurrence'])}")
+    if rem.get("notes"):
+        lines.append(f"• Notes: {html.escape(rem['notes'])}")
+    return "\n".join(lines)
+
+
+async def _run_reminder_cycle(app: Application) -> None:
+    """Deliver any due or advance-notice reminders with inline Done/Snooze buttons."""
+    if not ALLOWED_CHAT_IDS:
+        return
+    events = await asyncio.to_thread(reminder_store.get_due_notifications)
+    for event in events:
+        rem = event["reminder"]
+        text = _format_reminder_alert_html(event)
+        keyboard = _reminder_keyboard(rem["id"])
+        delivered = False
+        for chat_id in ALLOWED_CHAT_IDS:
+            try:
+                await app.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=keyboard,
+                )
+                delivered = True
+            except Exception:
+                logger.exception(
+                    "Failed to send reminder #%s to chat_id=%s", rem["id"], chat_id
+                )
+        if delivered:
+            await asyncio.to_thread(reminder_store.mark_notified, rem["id"], event["stage_key"])
+
+
+async def _reminder_loop(app: Application) -> None:
+    """Lightweight 60-second local SQLite loop for due & advance-notice reminders."""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            await _run_reminder_cycle(app)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Unexpected error in reminder loop")
+        await asyncio.sleep(60)
+
+
+async def reminders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        await _reject_unauthorized(update)
+        return
+    items = reminder_store.list_reminders(include_done=False)
+    if not items:
+        await update.message.reply_text(
+            "No active reminders.\nJust tell me in chat, e.g. <i>\"Remind me to cancel my gym contract before March 15, warn 14 days early\"</i>.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    lines = ["<b>Active Reminders</b>"]
+    for r in items:
+        extra = []
+        if r.get("recurrence"):
+            extra.append(f"repeats {r['recurrence']}")
+        if r.get("advance_days"):
+            extra.append(f"warn {r['advance_days']}d early")
+        if r.get("snoozed_until"):
+            extra.append(f"snoozed until {r['snoozed_until']}")
+        meta = f" <i>({', '.join(extra)})</i>" if extra else ""
+        lines.append(
+            f"• <b>#{r['id']}</b> <code>{html.escape(r['due_at'])}</code> — {html.escape(r['title'])}{meta}"
+        )
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def reminder_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle inline Done / Snooze buttons on reminder alerts."""
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    if ALLOWED_CHAT_IDS and query.message and query.message.chat_id not in ALLOWED_CHAT_IDS:
+        await query.answer("Not authorized.", show_alert=True)
+        return
+
+    parts = query.data.split(":")
+    if len(parts) < 3 or parts[0] != "rem":
+        await query.answer()
+        return
+
+    action = parts[1]
+    try:
+        rem_id = int(parts[2])
+    except ValueError:
+        await query.answer("Invalid reminder.", show_alert=True)
+        return
+
+    if action == "done":
+        res = reminder_store.complete_reminder(rem_id)
+        if res is None:
+            await query.answer("Reminder not found.", show_alert=True)
+            return
+        if res.get("advanced_recurring"):
+            status_line = f"\n\n✅ Completed — next due <code>{html.escape(res['due_at'])}</code>"
+            await query.answer(f"Done! Next due {res['due_at']}")
+        else:
+            status_line = "\n\n✅ Marked done."
+            await query.answer("Marked done!")
+        await query.edit_message_text(
+            (query.message.text_html or html.escape(query.message.text or "")) + status_line,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if action == "snooze" and len(parts) >= 4:
+        delta = _parse_mute_duration(parts[3])
+        if delta is None:
+            await query.answer("Invalid snooze.", show_alert=True)
+            return
+        res = reminder_store.snooze_reminder(rem_id, delta)
+        if res is None:
+            await query.answer("Reminder not found.", show_alert=True)
+            return
+        await query.answer(f"Snoozed until {res['snoozed_until']}")
+        await query.edit_message_text(
+            (query.message.text_html or html.escape(query.message.text or ""))
+            + f"\n\n⏰ Snoozed until <code>{html.escape(res['snoozed_until'])}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await query.answer()
+
+
 async def proactive_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         await _reject_unauthorized(update)
@@ -707,9 +872,10 @@ def main() -> None:
 
     dashboard_server, dashboard_url = _start_embedded_dashboard()
     proactive_task: asyncio.Task | None = None
+    reminder_task: asyncio.Task | None = None
 
     async def _post_init(app: Application) -> None:
-        nonlocal proactive_task
+        nonlocal proactive_task, reminder_task
         started_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         me = await app.bot.get_me()
         username = f"@{me.username}" if me and me.username else "Telegram bot"
@@ -718,6 +884,7 @@ def main() -> None:
                 [
                     BotCommand("dsw", "Today's readiness & workout guidance"),
                     BotCommand("swap", "Equivalent workout in another sport"),
+                    BotCommand("reminders", "List active & recurring reminders"),
                     BotCommand("remember", "Save a personal goal, injury, or preference"),
                     BotCommand("memory", "List saved Coach Memory"),
                     BotCommand("forget", "Delete a saved memory"),
@@ -734,24 +901,27 @@ def main() -> None:
             started_at,
         )
         logger.info("Local web dashboard: %s", dashboard_url)
-        if ALLOWED_CHAT_IDS and PROACTIVE_CHECK_INTERVAL_MINS > 0:
-            proactive_task = asyncio.create_task(_proactive_loop(app), name="proactive-coach")
+        if ALLOWED_CHAT_IDS:
+            reminder_task = asyncio.create_task(_reminder_loop(app), name="reminder-scheduler")
+            if PROACTIVE_CHECK_INTERVAL_MINS > 0:
+                proactive_task = asyncio.create_task(_proactive_loop(app), name="proactive-coach")
+                logger.info(
+                    "Proactive coach active (checking every %d min, quiet hours %02d:00–%02d:00).",
+                    PROACTIVE_CHECK_INTERVAL_MINS,
+                    proactive_coach.DEFAULT_QUIET_START_HOUR,
+                    proactive_coach.DEFAULT_QUIET_END_HOUR,
+                )
+        else:
             logger.info(
-                "Proactive coach active (checking every %d min, quiet hours %02d:00–%02d:00).",
-                PROACTIVE_CHECK_INTERVAL_MINS,
-                proactive_coach.DEFAULT_QUIET_START_HOUR,
-                proactive_coach.DEFAULT_QUIET_END_HOUR,
-            )
-        elif not ALLOWED_CHAT_IDS:
-            logger.info(
-                "Proactive coach idle: set TELEGRAM_ALLOWED_CHAT_IDS in .env so the bot knows who to message."
+                "Proactive coach & reminders idle: set TELEGRAM_ALLOWED_CHAT_IDS in .env so the bot knows who to message."
             )
 
     async def _post_shutdown(app: Application) -> None:
-        if proactive_task is not None:
-            proactive_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await proactive_task
+        for task in (proactive_task, reminder_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     application = (
         Application.builder()
@@ -763,11 +933,13 @@ def main() -> None:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("dsw", dsw))
     application.add_handler(CommandHandler("swap", swap))
+    application.add_handler(CommandHandler("reminders", reminders_cmd))
     application.add_handler(CommandHandler("remember", remember))
     application.add_handler(CommandHandler("memory", memory_list))
     application.add_handler(CommandHandler("forget", forget))
     application.add_handler(CommandHandler("clear", clear_chat))
     application.add_handler(CommandHandler("proactive", proactive_cmd))
+    application.add_handler(CallbackQueryHandler(reminder_callback, pattern=r"^rem:"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, chat_message))
 
     logger.info("Bot starting...")

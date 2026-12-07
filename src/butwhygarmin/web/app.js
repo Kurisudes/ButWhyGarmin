@@ -955,6 +955,8 @@
       if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
       renderMarkdown(out, payload.answer);
       loadMemories();
+      loadDiary();
+      loadReminders();
       if (activeMemoryTab === "traces") loadTraces();
     } catch (err) {
       out.replaceChildren(el("p", { class: "empty-state", text: `Error: ${err.message}` }));
@@ -1328,6 +1330,386 @@
     }
   });
 
+  // ---------- Daily Diary & Habits (Phase 2) ----------
+  let activeDiaryTab = "diary";
+  let lastDiaryPayload = { today: "", entries: [], carpool: {}, habits: { dates: [], habits: [] } };
+
+  function populateDiaryForm(dateStr) {
+    const entry = (lastDiaryPayload.entries || []).find((e) => e.date === dateStr);
+    $("diary-date").value = dateStr || lastDiaryPayload.today || "";
+    if (!entry) {
+      $("diary-office").value = "";
+      $("diary-commute").value = "";
+      $("diary-stress").value = "";
+      $("diary-fasting").checked = false;
+      $("diary-summary").value = "";
+      return;
+    }
+    $("diary-office").value =
+      entry.went_to_office === 1 ? "office" : entry.went_to_office === 0 ? "home" : "";
+    $("diary-commute").value = entry.commute_with || "";
+    $("diary-stress").value = entry.perceived_stress != null ? String(entry.perceived_stress) : "";
+    $("diary-fasting").checked = entry.intermittent_fasting === 1;
+    $("diary-summary").value = entry.summary || "";
+  }
+
+  function renderDiaryList(payload) {
+    const carpoolEl = $("carpool-summary");
+    carpoolEl.replaceChildren();
+    const cp = payload.carpool || {};
+    const partners = Object.entries(cp.commute_partners || {}).sort((a, b) => b[1] - a[1]);
+    if (cp.office_days || cp.home_days) {
+      carpoolEl.classList.remove("hidden");
+      carpoolEl.appendChild(el("span", { class: "pill pill-accent", text: `30d Office: ${cp.office_days || 0}d` }));
+      carpoolEl.appendChild(el("span", { class: "pill", text: `Home: ${cp.home_days || 0}d` }));
+      for (const [name, cnt] of partners) {
+        carpoolEl.appendChild(el("span", { class: "pill pill-violet", text: `🚗 ${name} (${cnt}×)` }));
+      }
+    } else {
+      carpoolEl.classList.add("hidden");
+    }
+
+    const list = $("diary-list");
+    list.replaceChildren();
+    const entries = payload.entries || [];
+    if (!entries.length) {
+      list.appendChild(
+        el("p", { class: "empty-state", text: "No diary entries yet. Log your day above or message the Telegram bot." })
+      );
+      return;
+    }
+
+    for (const e of entries) {
+      const pills = [el("span", { class: "pill", text: e.date })];
+      if (e.went_to_office === 1) {
+        const label = e.commute_with ? `Office · w/ ${e.commute_with}` : "Office";
+        pills.push(el("span", { class: "pill pill-accent", text: label }));
+      } else if (e.went_to_office === 0) {
+        pills.push(el("span", { class: "pill", text: "Home" }));
+      }
+      if (e.perceived_stress != null) {
+        const cls = e.perceived_stress >= 4 ? "pill pill-rose" : e.perceived_stress <= 2 ? "pill pill-green" : "pill pill-amber";
+        pills.push(el("span", { class: cls, text: `Stress ${e.perceived_stress}/5` }));
+      }
+      if (e.intermittent_fasting === 1) {
+        pills.push(el("span", { class: "pill pill-green", text: "IF ✓" }));
+      }
+
+      const row = el("div", { class: "list-row diary-row", title: "Click to load this day into the form" }, [
+        el("div", { style: "width: 100%;" }, [
+          el("div", { style: "display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px;" }, pills),
+          e.summary ? el("div", { class: "list-title", text: e.summary }) : null,
+        ]),
+      ]);
+      row.addEventListener("click", () => {
+        populateDiaryForm(e.date);
+        $("diary-summary").focus();
+      });
+      list.appendChild(row);
+    }
+  }
+
+  function renderHabitsList(payload) {
+    const list = $("habits-list");
+    list.replaceChildren();
+    const today = payload.today;
+    const habits = payload.habits?.habits || [];
+    if (!habits.length) {
+      list.appendChild(el("p", { class: "empty-state", text: "No habits configured yet. Add one above." }));
+      return;
+    }
+
+    for (const h of habits) {
+      const doneToday = Boolean(h.logs?.[today]?.completed);
+      const toggleBtn = el("button", {
+        type: "button",
+        class: doneToday ? "btn btn-primary" : "btn btn-secondary",
+        text: doneToday ? "Done today ✓" : "Mark today",
+      });
+      toggleBtn.addEventListener("click", async () => {
+        try {
+          const res = await fetch("/api/habits/log", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ habit_id: h.id, date: today, completed: !doneToday }),
+          });
+          if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+          await loadDiary();
+        } catch (err) {
+          showToast(`Could not log habit: ${err.message}`, "err");
+        }
+      });
+
+      const archiveBtn = el("button", { type: "button", class: "btn btn-ghost", text: "Archive" });
+      archiveBtn.addEventListener("click", async () => {
+        try {
+          const res = await fetch(`/api/habits/${h.id}`, { method: "DELETE" });
+          if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+          showToast(`Archived habit "${h.name}".`, "ok");
+          await loadDiary();
+        } catch (err) {
+          showToast(`Could not archive habit: ${err.message}`, "err");
+        }
+      });
+
+      list.appendChild(
+        el("div", { class: "list-row" }, [
+          el("div", {}, [
+            el("div", { class: "list-title", text: h.name }),
+            el("div", {
+              class: "list-sub",
+              text: `${h.schedule} · ${h.completed_in_window || 0} completed in last 14d`,
+            }),
+          ]),
+          el("div", { class: "row-actions" }, [toggleBtn, archiveBtn]),
+        ])
+      );
+    }
+  }
+
+  async function loadDiary() {
+    try {
+      const res = await fetch("/api/diary?days=14");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      lastDiaryPayload = await res.json();
+      const targetDate = $("diary-date").value || lastDiaryPayload.today;
+      populateDiaryForm(targetDate);
+      renderDiaryList(lastDiaryPayload);
+      renderHabitsList(lastDiaryPayload);
+      const count = (lastDiaryPayload.entries || []).length;
+      const habitCount = (lastDiaryPayload.habits?.habits || []).length;
+      $("diary-sub").textContent = `${count} logged day${count === 1 ? "" : "s"} (last 14d) · ${habitCount} active habit${habitCount === 1 ? "" : "s"}`;
+    } catch (err) {
+      showToast(`Failed to load diary: ${err.message}`, "err");
+    }
+  }
+
+  $("diary-date").addEventListener("change", (e) => populateDiaryForm(e.target.value));
+
+  $("diary-tabs").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-diarytab]");
+    if (!btn) return;
+    activeDiaryTab = btn.dataset.diarytab;
+    for (const b of $("diary-tabs").querySelectorAll(".seg-btn")) {
+      const active = b.dataset.diarytab === activeDiaryTab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    }
+    $("diary-log-view").classList.toggle("hidden", activeDiaryTab !== "diary");
+    $("diary-habits-view").classList.toggle("hidden", activeDiaryTab !== "habits");
+  });
+
+  $("form-diary").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const officeVal = $("diary-office").value;
+    const stressVal = $("diary-stress").value;
+    const payload = {
+      date: $("diary-date").value || undefined,
+      went_to_office: officeVal === "office" ? true : officeVal === "home" ? false : null,
+      commute_with: $("diary-commute").value.trim(),
+      perceived_stress: stressVal ? Number(stressVal) : null,
+      intermittent_fasting: $("diary-fasting").checked,
+      summary: $("diary-summary").value.trim(),
+    };
+    try {
+      const res = await fetch("/api/diary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      showToast(`Saved diary for ${data.entry.date}.`, "ok");
+      await loadDiary();
+    } catch (err) {
+      showToast(`Could not save diary: ${err.message}`, "err");
+    }
+  });
+
+  $("form-habit").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("habit-name").value.trim();
+    const schedule = $("habit-schedule").value.trim() || "daily";
+    if (!name) return;
+    try {
+      const res = await fetch("/api/habits", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, schedule }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      $("habit-name").value = "";
+      showToast(`Added habit "${data.habit.name}".`, "ok");
+      await loadDiary();
+    } catch (err) {
+      showToast(`Could not add habit: ${err.message}`, "err");
+    }
+  });
+
+  // ---------- Smart Reminders (Phase 3) ----------
+  function renderRemindersList(items) {
+    const list = $("reminders-list");
+    list.replaceChildren();
+    const activeCount = items.filter((r) => r.status === "active").length;
+    $("btn-diary-label").textContent = activeCount > 0 ? `Diary & Reminders (${activeCount})` : "Diary & Reminders";
+    $("reminders-sub").textContent = `${activeCount} active reminder${activeCount === 1 ? "" : "s"}`;
+
+    if (!items.length) {
+      list.appendChild(
+        el("p", { class: "empty-state", text: "No reminders yet. Add one above or tell the Telegram bot." })
+      );
+      return;
+    }
+
+    const nowIso = new Date().toISOString().slice(0, 16).replace("T", " ");
+    for (const r of items) {
+      const isDone = r.status !== "active";
+      const pills = [el("span", { class: "pill", text: `#${r.id}` })];
+      const dueClass = isDone
+        ? "pill pill-green"
+        : r.due_at <= nowIso
+          ? "pill pill-rose"
+          : "pill pill-accent";
+      pills.push(el("span", { class: dueClass, text: isDone ? `Done · ${r.due_at}` : r.due_at }));
+      if (r.recurrence) pills.push(el("span", { class: "pill pill-violet", text: `🔁 ${r.recurrence}` }));
+      if (r.advance_days) pills.push(el("span", { class: "pill pill-amber", text: `warn -${r.advance_days}d` }));
+      if (r.snoozed_until && !isDone) pills.push(el("span", { class: "pill", text: `💤 ${r.snoozed_until}` }));
+
+      const actions = [];
+      if (!isDone) {
+        const doneBtn = el("button", { type: "button", class: "btn btn-primary", text: "Done" });
+        doneBtn.addEventListener("click", async () => {
+          try {
+            const res = await fetch(`/api/reminders/${r.id}/done`, { method: "POST" });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+            showToast(
+              data.reminder.advanced_recurring
+                ? `Advanced #${r.id} → next due ${data.reminder.due_at}`
+                : `Marked reminder #${r.id} done.`,
+              "ok"
+            );
+            await loadReminders();
+          } catch (err) {
+            showToast(`Could not complete reminder: ${err.message}`, "err");
+          }
+        });
+
+        const snooze1d = el("button", { type: "button", class: "btn btn-secondary", text: "+1d" });
+        snooze1d.addEventListener("click", async () => {
+          try {
+            const res = await fetch(`/api/reminders/${r.id}/snooze`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ days: 1 }),
+            });
+            if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+            showToast(`Snoozed #${r.id} by 1 day.`, "ok");
+            await loadReminders();
+          } catch (err) {
+            showToast(`Could not snooze reminder: ${err.message}`, "err");
+          }
+        });
+
+        const snooze7d = el("button", { type: "button", class: "btn btn-secondary", text: "+1w" });
+        snooze7d.addEventListener("click", async () => {
+          try {
+            const res = await fetch(`/api/reminders/${r.id}/snooze`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ days: 7 }),
+            });
+            if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+            showToast(`Snoozed #${r.id} by 1 week.`, "ok");
+            await loadReminders();
+          } catch (err) {
+            showToast(`Could not snooze reminder: ${err.message}`, "err");
+          }
+        });
+
+        actions.push(doneBtn, snooze1d, snooze7d);
+      }
+
+      const delBtn = el("button", { type: "button", class: "btn btn-ghost", text: "Delete" });
+      delBtn.addEventListener("click", async () => {
+        try {
+          const res = await fetch(`/api/reminders/${r.id}`, { method: "DELETE" });
+          if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+          showToast(`Deleted reminder #${r.id}.`, "ok");
+          await loadReminders();
+        } catch (err) {
+          showToast(`Could not delete reminder: ${err.message}`, "err");
+        }
+      });
+      actions.push(delBtn);
+
+      list.appendChild(
+        el("div", { class: "list-row" }, [
+          el("div", {}, [
+            el("div", { style: "display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px;" }, pills),
+            el("div", { class: "list-title", text: r.title }),
+            r.notes ? el("div", { class: "list-sub", text: r.notes }) : null,
+          ]),
+          el("div", { class: "row-actions" }, actions),
+        ])
+      );
+    }
+  }
+
+  async function loadReminders() {
+    try {
+      const includeDone = $("reminders-show-done").checked ? "1" : "0";
+      const res = await fetch(`/api/reminders?include_done=${includeDone}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = await res.json();
+      renderRemindersList(payload.reminders || []);
+    } catch (err) {
+      showToast(`Failed to load reminders: ${err.message}`, "err");
+    }
+  }
+
+  $("reminders-show-done").addEventListener("change", loadReminders);
+
+  $("btn-diary-jump").addEventListener("click", () => {
+    $("diary-reminders-grid").scrollIntoView({ behavior: "smooth", block: "start" });
+    loadDiary();
+    loadReminders();
+  });
+
+  $("form-reminder").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = $("rem-title").value.trim();
+    const due_at = $("rem-due").value.trim();
+    if (!title || !due_at) return;
+    try {
+      const res = await fetch("/api/reminders", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title,
+          due_at,
+          recurrence: $("rem-recurrence").value || null,
+          advance_days: $("rem-advance").value.trim() || null,
+          notes: $("rem-notes").value.trim() || null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      $("rem-title").value = "";
+      $("rem-due").value = "";
+      $("rem-recurrence").value = "";
+      $("rem-advance").value = "";
+      $("rem-notes").value = "";
+      showToast(`Created reminder #${data.reminder.id}: ${data.reminder.title}`, "ok");
+      await loadReminders();
+    } catch (err) {
+      showToast(`Could not create reminder: ${err.message}`, "err");
+    }
+  });
+
   loadDashboard();
   loadMemories();
+  loadDiary();
+  loadReminders();
 })();

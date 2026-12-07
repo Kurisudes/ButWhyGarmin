@@ -18,6 +18,10 @@ def test_init_db_creates_all_tables(db_path):
         "sync_meta",
         "proactive_notifications",
         "agent_traces",
+        "daily_diary",
+        "habits",
+        "habit_logs",
+        "reminders",
     } <= tables
 
 

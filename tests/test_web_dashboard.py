@@ -147,3 +147,103 @@ def test_memories_crud_and_clear_history(db_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_diary_habits_and_reminders_api(db_path):
+    server, base_url = _start_test_server(db_path)
+    try:
+        # Save diary entry
+        req = urllib.request.Request(
+            f"{base_url}/api/diary",
+            data=json.dumps(
+                {
+                    "date": "2026-12-07",
+                    "went_to_office": True,
+                    "commute_with": "Alex",
+                    "perceived_stress": 3,
+                    "intermittent_fasting": True,
+                    "summary": "Productive day",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 200
+            saved = json.loads(resp.read().decode("utf-8"))
+        assert saved["entry"]["commute_with"] == "Alex"
+
+        # Create + log custom habit
+        h_req = urllib.request.Request(
+            f"{base_url}/api/habits",
+            data=json.dumps({"name": "Mobility", "schedule": "daily"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(h_req) as resp:
+            assert resp.status == 201
+            habit_id = json.loads(resp.read().decode("utf-8"))["habit"]["id"]
+
+        log_req = urllib.request.Request(
+            f"{base_url}/api/habits/log",
+            data=json.dumps({"habit_id": habit_id, "date": "2026-12-07", "completed": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(log_req) as resp:
+            assert resp.status == 200
+
+        with urllib.request.urlopen(f"{base_url}/api/diary?days=14") as resp:
+            diary_data = json.loads(resp.read().decode("utf-8"))
+        assert len(diary_data["entries"]) == 1
+        assert any(h["name"] == "Mobility" for h in diary_data["habits"]["habits"])
+
+        # Archive habit
+        arch_req = urllib.request.Request(f"{base_url}/api/habits/{habit_id}", method="DELETE")
+        with urllib.request.urlopen(arch_req) as resp:
+            assert resp.status == 200
+
+        # Create, snooze, complete, and delete reminder
+        r_req = urllib.request.Request(
+            f"{base_url}/api/reminders",
+            data=json.dumps(
+                {
+                    "title": "Cancel contract",
+                    "due_at": "2026-12-31",
+                    "advance_days": "30,7,1",
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(r_req) as resp:
+            assert resp.status == 201
+            rem_id = json.loads(resp.read().decode("utf-8"))["reminder"]["id"]
+
+        with urllib.request.urlopen(f"{base_url}/api/reminders") as resp:
+            rem_list = json.loads(resp.read().decode("utf-8"))["reminders"]
+        assert len(rem_list) == 1
+        assert rem_list[0]["advance_days"] == "30,7,1"
+
+        snz_req = urllib.request.Request(
+            f"{base_url}/api/reminders/{rem_id}/snooze",
+            data=json.dumps({"days": 1}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(snz_req) as resp:
+            assert resp.status == 200
+
+        done_req = urllib.request.Request(
+            f"{base_url}/api/reminders/{rem_id}/done", method="POST"
+        )
+        with urllib.request.urlopen(done_req) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["reminder"]["status"] == "done"
+
+        del_req = urllib.request.Request(f"{base_url}/api/reminders/{rem_id}", method="DELETE")
+        with urllib.request.urlopen(del_req) as resp:
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -109,6 +109,92 @@ def create_mcp_server(db_path: str = db_setup.DB_PATH):
         """Delete an existing personal memory by ID."""
         return ToolSession(db_path).delete_memory(memory_id=memory_id)
 
+    @mcp.tool()
+    def log_diary(
+        date: str | None = None,
+        summary: str | None = None,
+        went_to_office: bool | None = None,
+        commute_with: str | None = None,
+        perceived_stress: int | None = None,
+        intermittent_fasting: bool | None = None,
+    ) -> str:
+        """Log or update a daily diary entry (activities, office/carpool, perceived stress 1-5, intermittent fasting)."""
+        return ToolSession(db_path).log_diary(
+            date=date,
+            summary=summary,
+            went_to_office=went_to_office,
+            commute_with=commute_with,
+            perceived_stress=perceived_stress,
+            intermittent_fasting=intermittent_fasting,
+        )
+
+    @mcp.tool()
+    def get_diary_and_habits(
+        days: int = 14,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> str:
+        """Query daily diary entries, 30-day carpool summary, and custom habit logs."""
+        return ToolSession(db_path).get_diary_and_habits(
+            days=days, start_date=start_date, end_date=end_date
+        )
+
+    @mcp.tool()
+    def log_habit(
+        habit_name: str,
+        completed: bool = True,
+        date: str | None = None,
+        note: str | None = None,
+        schedule: str = "daily",
+    ) -> str:
+        """Log completion or skip for a repeatable habit."""
+        return ToolSession(db_path).log_habit(
+            habit_name=habit_name,
+            completed=completed,
+            date=date,
+            note=note,
+            schedule=schedule,
+        )
+
+    @mcp.tool()
+    def create_reminder(
+        title: str,
+        due_at: str,
+        notes: str | None = None,
+        recurrence: str | None = None,
+        advance_days: str | None = None,
+    ) -> str:
+        """Create a one-off or recurring reminder with optional multi-day advance notice (e.g. '30,7,1')."""
+        return ToolSession(db_path).create_reminder(
+            title=title,
+            due_at=due_at,
+            notes=notes,
+            recurrence=recurrence,
+            advance_days=advance_days,
+        )
+
+    @mcp.tool()
+    def list_reminders(include_done: bool = False) -> str:
+        """List active (or all) scheduled reminders."""
+        return ToolSession(db_path).list_reminders(include_done=include_done)
+
+    @mcp.tool()
+    def complete_reminder(reminder_id: int) -> str:
+        """Mark a reminder done by ID (recurring reminders automatically advance)."""
+        return ToolSession(db_path).complete_reminder(reminder_id=reminder_id)
+
+    @mcp.tool()
+    def snooze_reminder(reminder_id: int, days: int = 1, hours: int = 0) -> str:
+        """Snooze an active reminder by days and/or hours."""
+        return ToolSession(db_path).snooze_reminder(
+            reminder_id=reminder_id, days=days, hours=hours
+        )
+
+    @mcp.tool()
+    def delete_reminder(reminder_id: int) -> str:
+        """Permanently delete a reminder by ID."""
+        return ToolSession(db_path).delete_reminder(reminder_id=reminder_id)
+
     return mcp
 
 

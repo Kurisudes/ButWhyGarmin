@@ -26,7 +26,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from butwhygarmin import db_setup, garmin_sync, llm_engine, memory_store
+from butwhygarmin import (
+    db_setup,
+    garmin_sync,
+    journal_store,
+    llm_engine,
+    memory_store,
+    reminder_store,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +255,35 @@ def create_server(
                 self._send_json({"traces": traces})
                 return
 
+            if path == "/api/diary":
+                params = parse_qs(parsed.query)
+                try:
+                    days = max(1, min(180, int(params.get("days", ["14"])[0])))
+                except ValueError:
+                    self._send_json({"error": "Invalid days parameter."}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(
+                    {
+                        "today": dt.date.today().isoformat(),
+                        "entries": journal_store.list_diary(days=days, db_path=db_path),
+                        "carpool": journal_store.carpool_summary(days=30, db_path=db_path),
+                        "habits": journal_store.get_habits_with_logs(days=days, db_path=db_path),
+                    }
+                )
+                return
+
+            if path == "/api/reminders":
+                params = parse_qs(parsed.query)
+                include_done = params.get("include_done", ["0"])[0] in ("1", "true", "yes")
+                self._send_json(
+                    {
+                        "reminders": reminder_store.list_reminders(
+                            include_done=include_done, db_path=db_path
+                        )
+                    }
+                )
+                return
+
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:  # noqa: N802
@@ -350,6 +386,114 @@ def create_server(
                 self._send_json({"ok": True, "action": action, "answer": answer})
                 return
 
+            if path == "/api/diary":
+                try:
+                    body = self._read_json_body()
+                    entry = journal_store.upsert_diary(
+                        date_str=body.get("date"),
+                        summary=body.get("summary"),
+                        append_summary=False,
+                        went_to_office=body.get("went_to_office"),
+                        commute_with=body.get("commute_with"),
+                        perceived_stress=body.get("perceived_stress"),
+                        intermittent_fasting=body.get("intermittent_fasting"),
+                        db_path=db_path,
+                    )
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "entry": entry})
+                return
+
+            if path == "/api/habits":
+                try:
+                    body = self._read_json_body()
+                    habit = journal_store.create_habit(
+                        body.get("name") or "",
+                        schedule=body.get("schedule") or "daily",
+                        db_path=db_path,
+                    )
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "habit": habit}, HTTPStatus.CREATED)
+                return
+
+            if path == "/api/habits/log":
+                try:
+                    body = self._read_json_body()
+                    target = (
+                        body.get("habit_id")
+                        if body.get("habit_id") is not None
+                        else body.get("habit_name")
+                    )
+                    if target is None:
+                        raise ValueError("Specify habit_id or habit_name.")
+                    result = journal_store.log_habit(
+                        target,
+                        date_str=body.get("date"),
+                        completed=bool(body.get("completed", True)),
+                        note=body.get("note"),
+                        schedule_if_created=body.get("schedule") or "daily",
+                        db_path=db_path,
+                    )
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "log": result})
+                return
+
+            if path == "/api/reminders":
+                try:
+                    body = self._read_json_body()
+                    rem = reminder_store.create_reminder(
+                        title=body.get("title") or "",
+                        due_at=body.get("due_at") or "",
+                        notes=body.get("notes"),
+                        recurrence=body.get("recurrence"),
+                        advance_days=body.get("advance_days"),
+                        db_path=db_path,
+                    )
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"ok": True, "reminder": rem}, HTTPStatus.CREATED)
+                return
+
+            if path.startswith("/api/reminders/") and path.endswith("/done"):
+                raw_id = path.removeprefix("/api/reminders/").removesuffix("/done").strip("/")
+                try:
+                    rem_id = int(raw_id)
+                except ValueError:
+                    self._send_json({"error": "Invalid reminder ID."}, HTTPStatus.BAD_REQUEST)
+                    return
+                rem = reminder_store.complete_reminder(rem_id, db_path=db_path)
+                if rem is None:
+                    self._send_json({"error": "Reminder not found."}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "reminder": rem})
+                return
+
+            if path.startswith("/api/reminders/") and path.endswith("/snooze"):
+                raw_id = path.removeprefix("/api/reminders/").removesuffix("/snooze").strip("/")
+                try:
+                    rem_id = int(raw_id)
+                    body = self._read_json_body()
+                    days_val = max(0, int(body.get("days", 1) or 0))
+                    hours_val = max(0, int(body.get("hours", 0) or 0))
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                delta = dt.timedelta(days=days_val, hours=hours_val)
+                if delta.total_seconds() <= 0:
+                    delta = dt.timedelta(days=1)
+                rem = reminder_store.snooze_reminder(rem_id, delta=delta, db_path=db_path)
+                if rem is None:
+                    self._send_json({"error": "Reminder not found."}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "reminder": rem})
+                return
+
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_PUT(self) -> None:  # noqa: N802
@@ -398,6 +542,34 @@ def create_server(
                     self._send_json({"error": "Memory not found."}, HTTPStatus.NOT_FOUND)
                     return
                 self._send_json({"ok": True, "id": mem_id})
+                return
+
+            if path.startswith("/api/habits/"):
+                raw_id = path.removeprefix("/api/habits/").strip("/")
+                try:
+                    habit_id = int(raw_id)
+                except ValueError:
+                    self._send_json({"error": "Invalid habit ID."}, HTTPStatus.BAD_REQUEST)
+                    return
+                archived = journal_store.archive_habit(habit_id, db_path=db_path)
+                if not archived:
+                    self._send_json({"error": "Habit not found."}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "id": habit_id})
+                return
+
+            if path.startswith("/api/reminders/"):
+                raw_id = path.removeprefix("/api/reminders/").strip("/")
+                try:
+                    rem_id = int(raw_id)
+                except ValueError:
+                    self._send_json({"error": "Invalid reminder ID."}, HTTPStatus.BAD_REQUEST)
+                    return
+                deleted = reminder_store.delete_reminder(rem_id, db_path=db_path)
+                if not deleted:
+                    self._send_json({"error": "Reminder not found."}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json({"ok": True, "id": rem_id})
                 return
 
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)

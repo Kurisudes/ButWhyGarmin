@@ -191,6 +191,7 @@ html, body {
 
 input[type="text"],
 input[type="search"],
+input[type="date"],
 select {
   background: var(--bg);
   color: var(--text);
@@ -823,6 +824,74 @@ input:focus, select:focus {
   word-break: break-word;
   max-height: 220px;
   overflow: auto;
+}
+
+/* Diary, Habits & Reminders forms */
+.structured-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.form-row-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.field-label input,
+.field-label select {
+  width: 100%;
+}
+
+.form-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.84rem;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkbox-label input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.diary-row {
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.diary-row:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
 }
 
 .empty-state, .empty-cell {

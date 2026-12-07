@@ -27,8 +27,10 @@ Garmin Connect API (unofficial python-garminconnect)
 | `src/butwhygarmin/db_setup.py` | SQLite schema, idempotent column migrations, `get_connection()` | Single source of truth for schema & connection config (`Row` factory, commit/rollback). |
 | `src/butwhygarmin/secrets_store.py` | Secret resolution (`env` → OS Keychain via `keyring`) & setup CLI | Never prints secret values; supports passwordless Garmin login via `garmin-login`. |
 | `src/butwhygarmin/garmin_sync.py` | Garmin Connect auth, device capability sync, delta activity sync, daily wellness/intraday extraction | Defensive parsing (`_safe_fetch` + `NULL` on parse failure). |
-| `src/butwhygarmin/memory_store.py` | Long-term `athlete_memory` (categories, auto/manual, expiry) + rolling `chat_history` | Keeps follow-up context and athlete goals/injuries/preferences local in SQLite. |
-| `src/butwhygarmin/tools.py` | Shared pure-Python domain tool layer (`ToolSession`) | Single source of truth for all read/write tools used by both Gemini and MCP. |
+| `src/butwhygarmin/memory_store.py` | Long-term `athlete_memory` (categories, auto/manual, expiry), rolling `chat_history` & bounded `agent_traces` | Keeps follow-up context, athlete goals/injuries/preferences, and tool-call logs local in SQLite. |
+| `src/butwhygarmin/journal_store.py` | Daily diary (`daily_diary`) & custom habit tracking (`habits`, `habit_logs`) | Tracks daily notes, office/carpool partners, perceived stress (1–5), intermittent fasting, and repeatable habits with partial-update merging. |
+| `src/butwhygarmin/reminder_store.py` | Smart reminders (`reminders`) & due/advance-notice scheduler | Supports one-off and recurring deadlines (`daily`/`weekly`/`monthly`/`yearly`/`every N ...`), multi-day advance warnings (`30,7,1`), quiet hours, and snoozing. |
+| `src/butwhygarmin/tools.py` | Shared pure-Python domain tool layer (`ToolSession`) | Single source of truth for all read/write tools (Garmin, Memory, Diary/Habits, Reminders) used by both Gemini and MCP. |
 | `src/butwhygarmin/mcp_server.py` | Optional FastMCP server (`butwhygarmin-mcp`) | Exposes `tools.py` over stdio or Streamable HTTP to external MCP clients. |
 | `src/butwhygarmin/proactive_coach.py` | Signal detection, quiet hours, cooldowns & proactive message generation | Deduplicated in `proactive_notifications`; powers background check-ins and `/proactive`. |
 | `src/butwhygarmin/llm_engine.py` | Agentic ping-pong tool loop (`run_agent_turn`), concise prompts & Gemini failover | `ask_llm()` / `_generate_with_failover()` are the single LLM gateway. |
@@ -74,7 +76,9 @@ All schema definitions live in `src/butwhygarmin/db_setup.py`:
 - `daily_metrics` — daily wellness + intraday peak HR/stress clock times, sleep duration & stages, numeric HRV, Body Battery range, stress zone durations, calories, floors, respiration, SpO2, running VO2 Max.
 - `activities` — keyed by `activity_id` (name, type, start time, duration, distance, avg/max HR, calories, elevation, TE, training load).
 - `race_predictions`, `personal_records`, `events` — rolling predictions, PRs, and scheduled calendar events.
-- `athlete_memory`, `chat_history` — long-term personal facts and bounded session history.
+- `athlete_memory`, `chat_history`, `agent_traces` — long-term personal facts, bounded session history, and ping-pong tool-call traces.
+- `daily_diary`, `habits`, `habit_logs` — daily journal (office/carpool, perceived stress 1–5, intermittent fasting, notes) and repeatable habit completions.
+- `reminders` — one-off and recurring reminders with advance-notice milestones, snooze windows, and deduplicated notification stages.
 
 When adding columns to `daily_metrics` or `activities`, update both `SCHEMA` and `_NEW_DAILY_METRICS_COLUMNS` / `_NEW_ACTIVITIES_COLUMNS` so existing user databases migrate idempotently on startup.
 

@@ -22,6 +22,10 @@
       </div>
 
       <div class="topbar-actions">
+        <button id="btn-diary-jump" class="btn btn-ghost" type="button" title="Jump to Daily Diary, Habits &amp; Reminders">
+          <span id="btn-diary-label">Diary &amp; Reminders</span>
+        </button>
+
         <button id="btn-memory" class="btn btn-ghost" type="button" title="Jump to Coach Memory &amp; Conversation History">
           <span id="btn-memory-label">Coach Memory</span>
         </button>
@@ -178,6 +182,130 @@
           <p class="empty-state">No agent tool traces recorded yet. Send a message in Telegram or Web to see each ping-pong step.</p>
         </div>
       </div>
+    </section>
+
+    <!-- Daily Diary, Habits & Smart Reminders -->
+    <section id="diary-reminders-grid" class="split-grid" aria-label="Daily Diary, Habits, and Smart Reminders">
+      <article id="diary-section" class="panel">
+        <div class="panel-header">
+          <div>
+            <h3>Daily Diary &amp; Habits</h3>
+            <p class="panel-sub" id="diary-sub">Office/carpool, perceived stress, fasting &amp; daily notes</p>
+          </div>
+          <div class="segmented" role="tablist" aria-label="Diary view selector" id="diary-tabs">
+            <button type="button" role="tab" class="seg-btn active" data-diarytab="diary" aria-selected="true">Daily Log</button>
+            <button type="button" role="tab" class="seg-btn" data-diarytab="habits" aria-selected="false">Habits</button>
+          </div>
+        </div>
+
+        <div id="diary-log-view">
+          <form id="form-diary" class="structured-form">
+            <div class="form-row-grid">
+              <label class="field-label">
+                <span>Date</span>
+                <input id="diary-date" type="date" required>
+              </label>
+              <label class="field-label">
+                <span>Location</span>
+                <select id="diary-office">
+                  <option value="">—</option>
+                  <option value="office">Office</option>
+                  <option value="home">Home / Remote</option>
+                </select>
+              </label>
+              <label class="field-label">
+                <span>Drove with</span>
+                <input id="diary-commute" type="text" placeholder="e.g. Alex" autocomplete="off">
+              </label>
+              <label class="field-label">
+                <span>Stress (1–5)</span>
+                <select id="diary-stress">
+                  <option value="">—</option>
+                  <option value="1">1 · Calm</option>
+                  <option value="2">2 · Low</option>
+                  <option value="3">3 · Moderate</option>
+                  <option value="4">4 · High</option>
+                  <option value="5">5 · Very stressed</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-inline-row">
+              <label class="checkbox-label">
+                <input id="diary-fasting" type="checkbox">
+                <span>Intermittent fasting</span>
+              </label>
+            </div>
+            <div class="ask-form">
+              <input id="diary-summary" type="text" placeholder="What did you do today? (click any entry below to edit)" autocomplete="off">
+              <button class="btn btn-primary" type="submit">Save Day</button>
+            </div>
+          </form>
+
+          <div id="carpool-summary" class="pill-row hidden"></div>
+          <div id="diary-list" class="list-stack" style="margin-top: 12px;">
+            <p class="empty-state">No diary entries yet. Log your day here or tell the Telegram bot.</p>
+          </div>
+        </div>
+
+        <div id="diary-habits-view" class="hidden">
+          <form id="form-habit" class="ask-form" style="margin-bottom: 12px;">
+            <input id="habit-name" type="text" placeholder="New habit (e.g. Intermittent Fasting, Stretching)" autocomplete="off" required>
+            <input id="habit-schedule" type="text" placeholder="Schedule (daily, mon)" value="daily" style="max-width: 150px;" autocomplete="off">
+            <button class="btn btn-primary" type="submit">Add</button>
+          </form>
+          <div id="habits-list" class="list-stack">
+            <p class="empty-state">No habits tracked yet.</p>
+          </div>
+        </div>
+      </article>
+
+      <article id="reminders-section" class="panel">
+        <div class="panel-header">
+          <div>
+            <h3>Smart Reminders</h3>
+            <p class="panel-sub" id="reminders-sub">Contract deadlines, bills &amp; recurring tasks</p>
+          </div>
+          <label class="checkbox-label">
+            <input id="reminders-show-done" type="checkbox">
+            <span>Show done</span>
+          </label>
+        </div>
+
+        <form id="form-reminder" class="structured-form">
+          <div class="ask-form">
+            <input id="rem-title" type="text" placeholder="Reminder title (e.g. Cancel gym contract)" autocomplete="off" required>
+            <button class="btn btn-primary" type="submit">Add</button>
+          </div>
+          <div class="form-row-grid">
+            <label class="field-label">
+              <span>Due (YYYY-MM-DD [HH:MM])</span>
+              <input id="rem-due" type="text" placeholder="2026-09-30" autocomplete="off" required>
+            </label>
+            <label class="field-label">
+              <span>Repeats</span>
+              <select id="rem-recurrence">
+                <option value="">One-off</option>
+                <option value="daily">Daily</option>
+                <option value="weekly">Weekly</option>
+                <option value="monthly">Monthly</option>
+                <option value="yearly">Yearly</option>
+              </select>
+            </label>
+            <label class="field-label">
+              <span>Advance notice (days)</span>
+              <input id="rem-advance" type="text" placeholder="e.g. 30,7,1" autocomplete="off">
+            </label>
+            <label class="field-label">
+              <span>Notes</span>
+              <input id="rem-notes" type="text" placeholder="Optional details" autocomplete="off">
+            </label>
+          </div>
+        </form>
+
+        <div id="reminders-list" class="list-stack" style="margin-top: 12px;">
+          <p class="empty-state">No active reminders. Add one above or ask the bot in Telegram.</p>
+        </div>
+      </article>
     </section>
 
     <!-- Activities Table -->

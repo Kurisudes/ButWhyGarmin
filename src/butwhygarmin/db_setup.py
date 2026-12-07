@@ -199,6 +199,57 @@ CREATE TABLE IF NOT EXISTS agent_traces (
     final_reply   TEXT NOT NULL DEFAULT '',
     error         TEXT
 );
+
+-- Daily personal diary: what you did, office vs home, carpool partner,
+-- subjective stress (1-5), and intermittent fasting flag.
+CREATE TABLE IF NOT EXISTS daily_diary (
+    date                 TEXT PRIMARY KEY,  -- YYYY-MM-DD
+    summary              TEXT,              -- what you did today (free-text)
+    went_to_office       INTEGER,           -- 0/1/NULL
+    commute_with         TEXT,              -- who you drove with to the office
+    perceived_stress     INTEGER,           -- subjective 1-5 rating
+    intermittent_fasting INTEGER,           -- 0/1/NULL (usually Mondays)
+    updated_at           TEXT NOT NULL
+);
+
+-- Custom repeatable habits (e.g. Intermittent Fasting on Mondays, Stretching daily).
+CREATE TABLE IF NOT EXISTS habits (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE,
+    schedule   TEXT NOT NULL DEFAULT 'daily',
+    active     INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS habit_logs (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    habit_id  INTEGER NOT NULL REFERENCES habits(id) ON DELETE CASCADE,
+    date      TEXT NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 1,
+    note      TEXT,
+    logged_at TEXT NOT NULL,
+    UNIQUE (habit_id, date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_habit_logs_date ON habit_logs (date, habit_id);
+
+-- One-off and recurring life-admin reminders (contracts, notice windows, chores).
+CREATE TABLE IF NOT EXISTS reminders (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    title             TEXT NOT NULL,
+    notes             TEXT,
+    due_at            TEXT NOT NULL,            -- YYYY-MM-DD HH:MM (local wall clock)
+    has_explicit_time INTEGER NOT NULL DEFAULT 0,
+    recurrence        TEXT,                     -- daily | weekly | monthly | yearly | every N days/weeks/months
+    advance_days      TEXT,                     -- comma-separated lead days, e.g. '30,7,1'
+    status            TEXT NOT NULL DEFAULT 'active',
+    snoozed_until     TEXT,                     -- YYYY-MM-DD HH:MM local
+    last_notified_at  TEXT,                     -- UTC ISO timestamp
+    notified_stages   TEXT NOT NULL DEFAULT '[]',
+    created_at        TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_status_due ON reminders (status, due_at);
 """
 
 # Columns added after the initial release. SQLite's ALTER TABLE has no

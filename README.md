@@ -35,10 +35,11 @@ You:  How has my sleep trended this week?   (plain DM messages work too!)
 
 | Command | What it does |
 | --- | --- |
-| *(Any message)* | Ask anything naturally about your last 30 days of metrics, activities, PRs, race predictions, upcoming races, and saved memory — with follow-up context. |
+| *(Any message)* | Ask anything naturally about your Garmin metrics, activities, PRs, races, diary/habits, or reminders — the assistant calls tools on demand, auto-remembers durable facts, logs your diary, and manages reminders. |
 | `/dsw` | Explains today's physiological readiness and workout guidance (adapts automatically to watches with or without Garmin Training Readiness). |
 | `/swap <activity>` | Calculates an equivalent workout for a different sport (e.g. `/swap HIIT`). |
-| `/remember <fact>` | Saves a persistent personal note (goals, injuries, schedule, preferences) in local SQLite so the coach knows you. |
+| `/reminders` | Lists active reminders with one-tap **Done / +1d / +1w** buttons. |
+| `/remember <fact>` | Explicitly saves a persistent personal note (goals, injuries, schedule, preferences) in local SQLite. |
 | `/memory` | Lists everything saved in Coach Memory. |
 | `/forget <id\|all>` | Deletes a saved memory item or clears all saved facts. |
 | `/clear` | Starts a fresh conversation by clearing short-term chat history (keeps saved `/memory` facts). |
@@ -53,20 +54,12 @@ Also in the box:
   skipping unsupported endpoints and adapting Telegram, Gemini prompts, and the web dashboard.
 - **Clean Telegram HTML formatting.** Converts Gemini Markdown into native Telegram HTML (`<b>`,
   `<i>`, `<code>`, `•` bullets) with tag-safe message chunking — no raw `**` or `###` clutter.
-- **Local Coach Memory & follow-up context.** Remembers recent conversation turns (last 24h) and
-  explicit `/remember` facts locally in `garmin_data.db`.
-- **Non-annoying proactive coaching.** Automatically congratulates you after today's runs/workouts,
-  nudges you when recovery looks great for a run, and surfaces gentle wellness hints (sleep dips,
-  stress spikes, HRV drops, almost hitting your step/weekly goal, upcoming race countdowns) —
-  strictly bounded by quiet hours (`21:00–08:00`), a daily cap (`2/day`), a 3-hour gap, and a 3-day
-  per-topic cooldown.
-- **Resilient Gemini failover.** Fast 15s per-model timeout and automatic failover across
-  `GEMINI_FALLBACK_MODELS` on `503`/`504`/`429`/`404` spikes or read timeouts.
-- **Grounded, direct answers.** System prompt enforces concise, question-focused replies and
-  explicitly forbids hallucinating missing data.
+- **Automatic Memory & Agentic Tools (`tools.py` + `butwhygarmin-mcp`).** Uses a bounded ping-pong tool-calling loop so Gemini fetches only the Garmin/diary/reminder data it needs, auto-saves durable facts with subtle `🧠 Noted:` receipts, and exposes the same tools over an optional MCP server (`pip install -e ".[mcp]"`).
+- **Daily Diary & Habit Tracking.** Track what you did each day, office vs. remote days, who you carpooled with, subjective perceived stress (`1–5`), intermittent fasting, and custom repeatable habits via natural Telegram chat or the web dashboard.
+- **Smart Reminders.** Set one-off or recurring reminders (e.g., contract cancellation deadlines with `30,7,1`-day advance warnings) via natural chat or the web dashboard, delivered with Telegram **Done / +1d / +1w** inline buttons.
 - **Localhost web dashboard (`butwhygarmin-web`).** Browse metrics, interactive SVG trend charts,
-  activities, PRs, race predictions, Coach Memory, prompt context, and Gemini coaching at
-  `http://127.0.0.1:8765`.
+  activities, PRs, race predictions, Coach Memory, Agent Traces, Daily Diary & Habits, Smart Reminders,
+  prompt context, and Gemini coaching at `http://127.0.0.1:8765`.
 - `export_garmin` & `push_workouts` — optional bulk JSON exporter and structured workout uploader.
 
 ## Quick start

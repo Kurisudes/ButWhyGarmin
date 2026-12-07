@@ -14,13 +14,16 @@ This document defines the maintainability requirements for **ButWhyGarmin**. All
   - Storage & migrations → `db_setup.py`
   - Secrets & Keychain → `secrets_store.py`
   - Garmin API ingestion → `garmin_sync.py`
-  - Athlete & chat memory → `memory_store.py`
+  - Athlete, chat & trace memory → `memory_store.py`
+  - Daily diary & habit tracking → `journal_store.py`
+  - Smart reminders & scheduling → `reminder_store.py`
+  - Shared domain tools & MCP → `tools.py`, `mcp_server.py`
   - Proactive triggers & guardrails → `proactive_coach.py`
   - LLM context & failover → `llm_engine.py`
   - Telegram formatting → `telegram_format.py`
   - Telegram transport & handlers → `main.py`
   - Local web server & frontend → `web_dashboard.py` + `web/`
-- **No circular imports.** Dependency flow must stay strictly layered: `db_setup` / `secrets_store` → `memory_store` / `garmin_sync` → `llm_engine` → `main` / `web_dashboard`.
+- **No circular imports.** Dependency flow must stay strictly layered: `db_setup` / `secrets_store` → `memory_store` / `journal_store` / `reminder_store` / `garmin_sync` → `tools` → `llm_engine` / `mcp_server` → `proactive_coach` → `main` / `web_dashboard`.
 
 ---
 
