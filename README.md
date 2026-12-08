@@ -85,7 +85,7 @@ python -m butwhygarmin.secrets_store setup
 python -m butwhygarmin
 ```
 
-*(With `pip install -e .`, you can also use the short CLI commands `butwhygarmin`, `butwhygarmin-web`, `butwhygarmin-secrets`, and `butwhygarmin-sync`.)*
+*(With `pip install -e .`, you can also use the short CLI commands `butwhygarmin`, `butwhygarmin-web`, `butwhygarmin-secrets`, `butwhygarmin-sync`, and `butwhygarmin-mcp`.)*
 
 Then open your bot in Telegram and send `/start` or `/dsw` (your Garmin data will sync automatically on first use).
 
@@ -137,10 +137,14 @@ This bot handles personal health data:
 ```text
 ButWhyGarmin/
 ├── src/butwhygarmin/
-│   ├── main.py              Telegram handlers, allowlist, memory commands
+│   ├── main.py              Telegram handlers, allowlist, /reminders, 60s reminder & proactive loops
 │   ├── telegram_format.py   Markdown -> Telegram HTML converter & chunker
-│   ├── llm_engine.py        SQLite -> concise prompt -> Gemini (with failover)
-│   ├── memory_store.py      Long-term athlete memory + short-term chat history
+│   ├── llm_engine.py        Agentic ping-pong tool loop + Gemini failover
+│   ├── tools.py             Shared pure-Python tool layer (Garmin, Memory, Diary/Habits, Reminders)
+│   ├── mcp_server.py        Optional MCP server (stdio / Streamable HTTP) wrapping tools.py
+│   ├── memory_store.py      Long-term auto/manual memory, rolling chat history & agent traces
+│   ├── journal_store.py     Daily diary (office/carpool, stress 1-5, fasting) & habit tracking
+│   ├── reminder_store.py    One-off/recurring reminders with advance-notice scheduling
 │   ├── proactive_coach.py   Signal-driven proactive nudges with anti-spam guardrails
 │   ├── garmin_sync.py       Garmin Connect -> SQLite (device capabilities & delta sync)
 │   ├── db_setup.py          SQLite schema, idempotent migrations, connection helper
@@ -151,14 +155,26 @@ ButWhyGarmin/
 │   └── push_workouts.py     Standalone structured workout uploader
 ├── docs/
 │   ├── ARCHITECTURE.md      System design, Garmin quirks, extension checklist
-│   └── MAINTAINABILITY.md   Maintainability requirements, standards, PR checklist
+│   ├── MAINTAINABILITY.md   Maintainability requirements, standards, PR checklist
+│   └── ROADMAP.md           Personal assistant roadmap & phase status (Phases 0–5)
 └── tests/                   Offline unit tests (no network/credentials required)
 ```
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system design, data flow, watch capability detection, schema migrations, and Garmin API quirks.
 - [docs/MAINTAINABILITY.md](docs/MAINTAINABILITY.md) — engineering standards, code quality gates, security rules, and PR checklist.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — personal assistant feature roadmap and implementation status.
 
 ## Optional tools
+
+### MCP server (optional)
+
+```bash
+pip install -e ".[mcp]"
+python -m butwhygarmin.mcp_server                                              # stdio (local MCP clients)
+python -m butwhygarmin.mcp_server --transport streamable-http --port 8766      # Streamable HTTP
+```
+
+Exposes all 16 shared tools (`tools.py`) to external MCP clients (Antigravity, Claude Desktop, Cursor, etc.).
 
 ### Local web dashboard
 

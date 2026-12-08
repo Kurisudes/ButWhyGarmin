@@ -88,4 +88,4 @@ This document defines the maintainability requirements for **ButWhyGarmin**. All
   1. Run `ruff check .` (must pass with 0 issues).
   2. Run `pytest` (all tests must pass).
   3. Inspect `git status` and `git diff` to confirm no `.env`, `*.db`, `*.log`, personal IDs, or API keys are staged.
-  4. Update `README.md` and `docs/ARCHITECTURE.md` if architecture, commands, or env variables changed.
+  4. Update `README.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, and `docs/MAINTAINABILITY.md` whenever phases, modules, commands, or env variables change so documentation never drifts from the codebase.

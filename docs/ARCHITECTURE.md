@@ -10,14 +10,27 @@ This document explains how **ButWhyGarmin** is structured, why key design decisi
 Garmin Connect API (unofficial python-garminconnect)
         │
         ▼
-  garmin_sync.py  ──►  db_setup.py (SQLite: garmin_data.db) ◄── memory_store.py
-        ▲                       │                                 (athlete_memory +
-        │                       │                                  chat_history)
-  secrets_store.py              ├──► llm_engine.py ──► Google Gemini API (fast failover)
-  (OS Keychain / env)           │         ▲
-                                ├──► main.py ──► telegram_format.py (Telegram HTML bot)
-                                │
-                                └──► web_dashboard.py + web/ (localhost 127.0.0.1 UI)
+  garmin_sync.py  ──►  db_setup.py (SQLite: garmin_data.db)
+        ▲                 ▲         ▲            ▲
+        │                 │         │            │
+  secrets_store.py  memory_store  journal_store  reminder_store
+  (OS Keychain/env) (facts, chat, (daily_diary,  (reminders +
+                     agent_traces) habits/logs)   due scheduler)
+                          │         │            │
+                          └────► tools.py ◄──────┘
+                                 (16 shared tools)
+                                  /           \
+                                 ▼             ▼
+                        llm_engine.py     mcp_server.py
+                        (ping-pong loop   (optional MCP
+                         + Gemini failover) stdio/HTTP)
+                          │         │
+                          ▼         ▼
+                proactive_coach   main.py ──► telegram_format.py
+                                  (Telegram bot + 60s reminder loop)
+                                    │
+                                    ▼
+                        web_dashboard.py + web/ (localhost 127.0.0.1 UI)
 ```
 
 ### Package Layout (`src/butwhygarmin/`)
@@ -31,7 +44,7 @@ Garmin Connect API (unofficial python-garminconnect)
 | `src/butwhygarmin/journal_store.py` | Daily diary (`daily_diary`) & custom habit tracking (`habits`, `habit_logs`) | Tracks daily notes, office/carpool partners, perceived stress (1–5), intermittent fasting, and repeatable habits with partial-update merging. |
 | `src/butwhygarmin/reminder_store.py` | Smart reminders (`reminders`) & due/advance-notice scheduler | Supports one-off and recurring deadlines (`daily`/`weekly`/`monthly`/`yearly`/`every N ...`), multi-day advance warnings (`30,7,1`), quiet hours, and snoozing. |
 | `src/butwhygarmin/tools.py` | Shared pure-Python domain tool layer (`ToolSession`) | Single source of truth for all read/write tools (Garmin, Memory, Diary/Habits, Reminders) used by both Gemini and MCP. |
-| `src/butwhygarmin/mcp_server.py` | Optional FastMCP server (`butwhygarmin-mcp`) | Exposes `tools.py` over stdio or Streamable HTTP to external MCP clients. |
+| `src/butwhygarmin/mcp_server.py` | Optional MCP server (`butwhygarmin-mcp`) | Exposes all 16 `tools.py` tools over stdio or Streamable HTTP (`MCPServer` in `mcp 2.x`, with `FastMCP` 1.x fallback). |
 | `src/butwhygarmin/proactive_coach.py` | Signal detection, quiet hours, cooldowns & proactive message generation | Deduplicated in `proactive_notifications`; powers background check-ins and `/proactive`. |
 | `src/butwhygarmin/llm_engine.py` | Agentic ping-pong tool loop (`run_agent_turn`), concise prompts & Gemini failover | `ask_llm()` / `_generate_with_failover()` are the single LLM gateway. |
 | `src/butwhygarmin/telegram_format.py` | Markdown → Telegram HTML (`ParseMode.HTML`) converter & safe chunker | Renders bold headings, `•` bullets, inline code, and `<pre>` blocks with balanced tags. |
@@ -59,12 +72,13 @@ Instead of hardcoding watch model names:
 
 ---
 
-## Memory Architecture (`memory_store.py`)
+## Memory & Observability Architecture (`memory_store.py`)
 
-Two transparent SQLite tables give the coach continuity without external cloud memory:
+Three transparent SQLite tables give the assistant continuity and full visibility without external cloud memory:
 
-1. **`athlete_memory` (long-term):** Explicit facts saved by the user via `/remember <fact>` (or the web **Coach Memory** dialog) — e.g., target races, injuries, weekly schedule, or preferred coaching style. Injected into every coaching prompt and removable anytime via `/forget <id|all>`.
-2. **`chat_history` (short-term):** Rolling transcript per session (`chat_id` in Telegram, `"web"` in the browser). The last 6 turns within 24 hours are included so follow-up questions (*"what about yesterday?"*, *"make that 30 minutes instead"*) work naturally. Pruned automatically to 24 messages per session and resettable via `/clear` or **New Chat**. Error replies are never recorded.
+1. **`athlete_memory` (long-term):** Durable personal facts (`category`, `source` = `manual` or `auto`, optional `expires_at`). Saved automatically by Gemini via `save_memory` / `update_memory` / `delete_memory` (with subtle `🧠 Noted:` receipts) or explicitly via `/remember` and the web **Coach Memory** panel. Expired entries are excluded from prompts automatically.
+2. **`chat_history` (short-term):** Rolling transcript per session (`chat_id` in Telegram, `"web"` in the browser). The last 6 turns within 24 hours are included so follow-up questions work naturally. Pruned automatically to 24 messages per session and resettable via `/clear` or **New Chat**. Error replies are never recorded.
+3. **`agent_traces` (bounded observability):** Captures each ping-pong agent turn (model used, rounds, per-tool arguments/results/timings, receipts, and final reply), pruned to the latest 100 entries and inspectable in the web dashboard's **Agent Traces** tab (`GET /api/traces`).
 
 ---
 
